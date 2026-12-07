@@ -31,7 +31,7 @@
 > **Notice:** StikDebug is no longer available on the App Store. Please use the official download methods below.
 
 <h3 align="center">
-<a href="https://altdirect.app/?url=https://stikdebug.xyz/index.json" target="_blank"><img src="https://altdirect.app/assets/png/AltSource_Blue.png" alt="Add AltSource" width="200"></a>
+<a href="https://altdirect.app/?url=https://stikdebug.xyz/index.json&app=com.stik.stikdebug" target="_blank"><img src="https://altdirect.app/assets/png/AltSource_Blue.png" alt="Add AltSource" width="200"></a>
 &nbsp;
 <a href="https://github.com/StikDebug/StikDebug/releases/latest" target="_blank"><img src="https://altdirect.app/assets/png/Download_Blue.png" alt="Download .ipa" width="200"></a>
 </h3>
@@ -85,12 +85,6 @@ StikDebug enables **JIT** for sideloaded apps on iOS 17.4+ without needing a com
 
 (Add images to a /screenshots/ folder in the repo and uncomment when ready.)
 -->
-
-## Kill a Process by URL
-
-Use `stikdebug://kill-process?name=ProcessName` to terminate a running process by its exact, case-sensitive executable name, not its bundle ID. For example: `stikdebug://kill-process?name=LiveContainer`. Percent-encode names containing spaces or other special characters.
-
-StikDebug asks for confirmation, then looks up the current PID before terminating the process. If several processes have the same name, use `stikdebug://kill-process?pid=1234` to select one. When both parameters are provided, `pid` takes precedence.
 
 ## Building from Source
 
