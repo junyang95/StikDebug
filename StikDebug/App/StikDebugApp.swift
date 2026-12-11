@@ -14,6 +14,7 @@ struct StikDebugApp: App {
 
     init() {
         AppBootstrapper.configure()
+        KeepAliveLiveActivity.endActiveSessions()
     }
 
     var body: some Scene {
@@ -33,9 +34,15 @@ struct StikDebugApp: App {
         case .background:
             shouldAttemptTunnelReconnect = true
         case .active:
-            if shouldAttemptTunnelReconnect {
+            if KeepAliveMethod.current == .liveActivities, !KeepAliveLiveActivity.isAvailable {
+                KeepAliveMethod.select(.silentAudio)
+            }
+            let pairingFileRemoved = TunnelManager.shared.isConnected &&
+                !FileManager.default.fileExists(atPath: PairingFileStore.url.path)
+            let shouldRefreshConnection = shouldAttemptTunnelReconnect
+            if shouldRefreshConnection || pairingFileRemoved {
                 shouldAttemptTunnelReconnect = false
-                startTunnelInBackground(showErrorUI: false)
+                startTunnelInBackground(showErrorUI: false, reconnect: shouldRefreshConnection)
             }
         default:
             break

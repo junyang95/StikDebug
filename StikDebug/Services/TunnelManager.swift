@@ -10,6 +10,7 @@ final class TunnelManager: ObservableObject {
     static let shared = TunnelManager()
 
     @Published private(set) var isConnected = false
+    @Published private(set) var hasConnectedThisSession = false
 
     @Published private(set) var isStarting = false
     @Published private(set) var lastError: NSError?
@@ -40,10 +41,10 @@ final class TunnelManager: ObservableObject {
         }
     }
 
-    func start(showErrorUI: Bool = true) {
+    func start(showErrorUI: Bool = true, reconnect: Bool = false) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                self.start(showErrorUI: showErrorUI)
+                self.start(showErrorUI: showErrorUI, reconnect: reconnect)
             }
             return
         }
@@ -52,10 +53,10 @@ final class TunnelManager: ObservableObject {
         let targetIP = DeviceConnectionContext.targetIPAddress
         let pairingFileURL = PairingFileStore.prepareURL()
         guard FileManager.default.fileExists(atPath: pairingFileURL.path) else {
-            let error = ConnectionDiagnostics.annotate(NSError(domain: "StikDebug", code: -17, userInfo: [NSLocalizedDescriptionKey: "Pairing file not found."]), stage: .pairingFile, targetIP: targetIP)
-            finishStart(.failure(error), diagnosis: ConnectionDiagnosis(problem: .pairingFile, isLocal: targetIP == DeviceConnectionContext.defaultTargetIPAddress), showErrorUI: showErrorUI)
+            finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
             return
         }
+        guard reconnect || !isConnected else { return }
 
         lastError = nil
         lastDiagnosis = nil
@@ -80,7 +81,11 @@ final class TunnelManager: ObservableObject {
             }
 
             DispatchQueue.main.async {
-                self.finishStart(result, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
+                if FileManager.default.fileExists(atPath: PairingFileStore.url.path) {
+                    self.finishStart(result, targetIP: targetIP, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
+                } else {
+                    self.finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
+                }
             }
         }
     }
@@ -102,7 +107,8 @@ final class TunnelManager: ObservableObject {
         }
     }
 
-    private func finishStart(_ result: Result<Void, NSError>, diagnosis: ConnectionDiagnosis?, notice: String? = nil, showErrorUI: Bool) {
+    private func finishStart(_ result: Result<Void, NSError>, targetIP: String, diagnosis: ConnectionDiagnosis?,
+                             notice: String? = nil, showErrorUI: Bool) {
         isStarting = false
         if restartPending {
             restartPending = false
@@ -112,19 +118,36 @@ final class TunnelManager: ObservableObject {
 
         switch result {
         case .success:
+            DeviceConnectionContext.recordSuccessfulLoopbackConnection(to: targetIP)
             lastError = nil
             lastDiagnosis = nil
+            hasConnectedThisSession = true
             isConnected = true
             setConnectionNotice(notice)
             LogManager.shared.addInfoLog("Tunnel connected successfully")
             mountDeveloperDiskImageIfNeeded()
         case .failure(let error):
             setConnectionNotice(nil)
+            hasConnectedThisSession = false
             lastDiagnosis = diagnosis
             lastError = error
             isConnected = false
             handleStartFailure(error, showErrorUI: showErrorUI)
         }
+    }
+
+    private func finishMissingPairingFile(targetIP: String, showErrorUI: Bool) {
+        JITEnableContext.shared.stopSyslogRelay()
+        if LocationSimulationSession.shared.isActive {
+            LocationSimulationSession.shared.stop()
+            LocationSimulationCommandQueue.shared.async {
+                _ = clear_simulated_location()
+            }
+        }
+        let error = ConnectionDiagnostics.annotate(NSError(domain: "StikDebug", code: -17, userInfo: [NSLocalizedDescriptionKey: "Pairing file not found."]), stage: .pairingFile, targetIP: targetIP)
+        finishStart(.failure(error), targetIP: targetIP,
+                    diagnosis: ConnectionDiagnosis(problem: .pairingFile, isLocal: targetIP == DeviceConnectionContext.defaultTargetIPAddress),
+                    showErrorUI: showErrorUI)
     }
 
     private func setConnectionNotice(_ notice: String?) {
@@ -190,8 +213,8 @@ final class TunnelManager: ObservableObject {
     }
 }
 
-func startTunnelInBackground(showErrorUI: Bool = true) {
-    TunnelManager.shared.start(showErrorUI: showErrorUI)
+func startTunnelInBackground(showErrorUI: Bool = true, reconnect: Bool = false) {
+    TunnelManager.shared.start(showErrorUI: showErrorUI, reconnect: reconnect)
 }
 
 func markTunnelDisconnected() {

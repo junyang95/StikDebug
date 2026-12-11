@@ -152,6 +152,8 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
             return .result(value: "Select an app to enable JIT for.")
         }
 
+        let keepAliveLease = DebugKeepAliveLease(usesBackgroundRuntime: KeepAliveLiveActivity.isStandalone)
+        defer { keepAliveLease.invalidate() }
         await ensureTunnel()
 
         var scriptData: Data? = nil
@@ -165,12 +167,18 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
         if ProcessInfo.processInfo.hasTXM, let sd = scriptData {
             let name = scriptName ?? bundleID
             callback = { pid, debugProxyHandle, remoteServerHandle, semaphore in
+                var scriptSucceeded = false
                 let model = RunJSViewModel(
                     pid: Int(pid),
                     debugProxy: debugProxyHandle,
                     remoteServer: remoteServerHandle,
                     semaphore: semaphore
                 )
+                keepAliveLease.scriptDidStart(model, name: name)
+                defer {
+                    keepAliveLease.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput,
+                                                  attachUnconfirmed: model.attachUnconfirmed)
+                }
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(
                         name: .intentJSScriptReady,
@@ -178,11 +186,17 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
                         userInfo: ["model": model, "scriptData": sd, "scriptName": name]
                     )
                 }
-                do { try model.runScript(data: sd, name: name) }
-                catch {
+                do {
+                    scriptSucceeded = try model.runScript(
+                        data: sd,
+                        name: name,
+                        onOutput: KeepAliveLiveActivity.isEnabled ? keepAliveLease.scriptDidLog : nil
+                    )
+                } catch {
                     semaphore.signal()
                     LogManager.shared.addErrorLog("Script error: \(error.localizedDescription)")
                 }
+                return model.didConfirmDetach
             }
         }
 
@@ -191,14 +205,14 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
         }
 
         let target = app?.displayName ?? bundleID
-        let success = JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
-
-        if success {
-            LogManager.shared.addInfoLog("JIT enabled for \(target) via Shortcut")
-            return .result(value: "Successfully enabled JIT for \(target).")
-        } else {
-            LogManager.shared.addErrorLog("Failed to enable JIT for \(target) via Shortcut")
-            return .result(value: "Failed to enable JIT for \(target).")
+        do {
+            try JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
+            let (outcome, _) = keepAliveLease.complete()
+            return .result(value: "\(outcome.title) · \(target)")
+        } catch {
+            LogManager.shared.addErrorLog(error.localizedDescription)
+            let (outcome, _) = keepAliveLease.complete(error: error)
+            return .result(value: "\(outcome.title) · \(target)\n\(error.localizedDescription)")
         }
     }
 }
@@ -297,9 +311,11 @@ struct StikDebugShortcuts: AppShortcutsProvider {
 // MARK: - Shared Tunnel Helper
 
 func ensureTunnel() async {
-    await MainActor.run {
-        markTunnelDisconnected()
+    let isConnecting = await MainActor.run {
         startTunnelInBackground(showErrorUI: false)
+        return TunnelManager.shared.isStarting
     }
-    try? await Task.sleep(nanoseconds: 1_000_000_000)
+    if isConnecting {
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+    }
 }

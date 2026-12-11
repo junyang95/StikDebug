@@ -835,6 +835,14 @@ enum LocationSimulationCommandQueue {
 }
 
 func simulate_location(_ deviceIP: String, _ latitude: Double, _ longitude: Double, _ pairingFile: String) -> Int32 {
+    guard FileManager.default.fileExists(atPath: pairingFile) else {
+        _ = clear_simulated_location()
+        DispatchQueue.main.async {
+            LocationSimulationSession.shared.stop()
+        }
+        return LocationSimulationStatus.pairingRead
+    }
+
     if let locationSimulation = LocationSimulationState.locationSimulation {
         if let ffiError = location_simulation_set(locationSimulation, latitude, longitude) {
             idevice_error_free(ffiError)
@@ -921,6 +929,7 @@ func simulate_location(_ deviceIP: String, _ latitude: Double, _ longitude: Doub
         return LocationSimulationStatus.locationSet
     }
 
+    DeviceConnectionContext.recordSuccessfulLoopbackConnection(to: deviceIP)
     let conditions = deviceIP == DeviceConnectionContext.defaultTargetIPAddress ? ConnectionDiagnostics.networkConditions() : nil
     let notice = ConnectionDiagnostics.connectedNotice(targetIP: deviceIP, conditions: conditions)
     NotificationCenter.default.post(name: .locationTunnelConnected, object: notice)

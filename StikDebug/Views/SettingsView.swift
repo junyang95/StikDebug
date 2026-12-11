@@ -16,8 +16,7 @@ struct SettingsView: View {
     @StateObject private var onDevicePairing = OnDevicePairingService.shared
     @AppStorage(UserDefaults.Keys.txmOverride) private var overrideTXMDetection = false
     @AppStorage(UserDefaults.Keys.confirmExternalJITRequests) private var confirmExternalJITRequests = true
-    @AppStorage("keepAliveAudio") private var keepAliveAudio = true
-    @AppStorage("keepAliveLocation") private var keepAliveLocation = true
+    @AppStorage(UserDefaults.Keys.keepAliveMethod) private var keepAliveMethod = KeepAliveMethod.silentAudio
     @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
     @AppStorage("TunnelRemotePairingPort") private var remotePairingPortOverride = ""
     @AppStorage(UserDefaults.Keys.mallocDebug) private var mallocDebug = false
@@ -32,6 +31,7 @@ struct SettingsView: View {
     @State private var remotePairingPortInput = ""
     @State private var automaticPortPlaceholder = "Discovering…"
     @State private var isShowingPairingFilePicker = false
+    @State private var isShowingLoopbackVPNSetup = false
     @State private var isImportingFile = false
     @State private var pairingImportMessage: (text: String, isError: Bool)?
     @State private var showDDIConfirmation = false
@@ -103,28 +103,35 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(isOn: $keepAliveAudio) {
+                    Picker("Background Keep-Alive", selection: Binding(
+                        get: { keepAliveMethod },
+                        set: KeepAliveMethod.select
+                    )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Silent Audio")
-                            Text("Plays inaudible audio so iOS keeps the app running.")
+                            Text("Uses silent audio to keep work running when you leave StikDebug.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onChange(of: keepAliveAudio) { _, enabled in
-                        handleAudioKeepAliveChange(enabled)
-                    }
+                        .tag(KeepAliveMethod.silentAudio)
 
-                    Toggle(isOn: $keepAliveLocation) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Background Location")
-                            Text("Uses low-accuracy location to stay alive when an activity needs it.")
+                            Text("Uses low-accuracy location updates to keep work running when you leave StikDebug.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onChange(of: keepAliveLocation) { _, enabled in
-                        handleLocationKeepAliveChange(enabled)
-                    }
+                        .tag(KeepAliveMethod.backgroundLocation)
 
+                        if KeepAliveLiveActivity.isAvailable {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Live Activities")
+                                Text("Uses silent audio and shows progress on the Lock Screen and Dynamic Island when you leave StikDebug.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .tag(KeepAliveMethod.liveActivities)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 } header: {
                     Text("Background Keep-Alive")
                 }
@@ -200,8 +207,10 @@ struct SettingsView: View {
                     Link(destination: SettingsLinks.pairingFileGuide) {
                         Label("Pairing File Guide", systemImage: "questionmark.circle")
                     }
-                    Button(action: connectLocalDevVPN) {
-                        Label("Connect LocalDevVPN", systemImage: "network")
+                    Button {
+                        isShowingLoopbackVPNSetup = true
+                    } label: {
+                        Label("Set Up Loopback VPN", systemImage: "network")
                     }
                     Link(destination: SettingsLinks.discord) {
                         Label("Discord Support", systemImage: "bubble.left.and.bubble.right")
@@ -218,6 +227,9 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .background(KeyboardTapDismissal())
             .scrollDismissesKeyboard(.interactively)
+        }
+        .sheet(isPresented: $isShowingLoopbackVPNSetup) {
+            LoopbackVPNSetupView()
         }
         .onAppear {
             targetDeviceIPInput = targetDeviceIP
@@ -258,7 +270,7 @@ struct SettingsView: View {
                     try PairingFileStore.importFromPicker(url, fileManager: fileManager)
                     isImportingFile = false
                     pairingImportMessage = (String(localized: "Imported successfully"), false)
-                    startTunnelInBackground()
+                    TunnelManager.shared.restart()
                     schedulePairingStatusDismiss()
                 } catch {
                     isImportingFile = false
@@ -299,25 +311,6 @@ struct SettingsView: View {
             txmLabel = processInfo.hasTXM ? "TXM" : "Non TXM"
         }
         return "Version \(appVersion) • iOS \(UIDevice.current.systemVersion) • \(txmLabel)"
-    }
-
-    private func handleAudioKeepAliveChange(_ enabled: Bool) {
-        if !enabled, !keepAliveLocation {
-            keepAliveLocation = true
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
-    }
-
-    private func handleLocationKeepAliveChange(_ enabled: Bool) {
-        if enabled {
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        } else if !keepAliveAudio {
-            keepAliveAudio = true
-        }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
     }
 
     // MARK: - Business Logic
@@ -427,15 +420,37 @@ private struct KeyboardTapDismissal: UIViewRepresentable {
     }
 }
 
-func connectLocalDevVPN() {
-    let callbackScheme = ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
-        ? "livecontainer"
-        : "stikdebug"
-    guard let url = URL(string: "localdevvpn://enable?scheme=\(callbackScheme)") else { return }
-    UIApplication.shared.open(url, options: [:]) { opened in
-        if !opened {
-            DispatchQueue.main.async {
-                UIApplication.shared.open(URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!)
+struct LoopbackVPNSetupView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    private let appStoreURL = URL(string: "https://apps.apple.com/app/sing-box-mt/id6785326793")!
+    private let profileURL = URL(string: "sing-box://import-remote-profile?url=https://raw.githubusercontent.com/CelloSerenity/sing-box-MT-loopback/refs/heads/main/local.json#Loopback")!
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Link(destination: appStoreURL) {
+                        Label("Download sing-box MT", systemImage: "arrow.down.app")
+                    }
+                    Button {
+                        openURL(profileURL) { accepted in
+                            if !accepted { openURL(appStoreURL) }
+                        }
+                    } label: {
+                        Label("Import Loopback Profile", systemImage: "square.and.arrow.down")
+                    }
+                } footer: {
+                    Text("Import the profile once. In sing-box MT, select Loopback and tap Play, then return to StikDebug.")
+                }
+            }
+            .navigationTitle("Loopback VPN Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
     }
