@@ -2,16 +2,21 @@ import SwiftUI
 import UIKit
 
 struct DeviceConnectionStatusView: View {
-    @Environment(\.openURL) private var openURL
     @ObservedObject private var tunnel = TunnelManager.shared
+    @ObservedObject private var mounting = MountingProgress.shared
     @AppStorage(UserDefaults.Keys.hasConnectedThroughLoopbackVPN) private var hasConnectedThroughLoopbackVPN = false
     @State private var didCopy = false
     @State private var isShowingLoopbackVPNSetup = false
     var isReadingApps = false
     var hasConfirmedApps = true
     var errorMessage: String?
+    var requiresJIT = false
 
-    private var isWorking: Bool { tunnel.isStarting || isReadingApps }
+    private var isPreparingJIT: Bool {
+        requiresJIT && tunnel.isConnected && !mounting.coolisMounted && mounting.isMounting
+    }
+
+    private var isWorking: Bool { tunnel.isStarting || isReadingApps || isPreparingJIT }
 
     private var errorDetail: String? {
         tunnel.lastError.map { "Code \($0.code): \($0.localizedDescription)" } ?? errorMessage
@@ -22,12 +27,17 @@ struct DeviceConnectionStatusView: View {
     }
 
     private var title: String {
+        if tunnel.isRetrying { return String(localized: "Retrying connection…") }
         if tunnel.isStarting { return String(localized: "Connecting…") }
         if let diagnosis { return diagnosis.title }
         if !tunnel.isConnected { return String(localized: "Device not connected") }
         if isReadingApps { return String(localized: "Connecting…") }
         if errorMessage != nil { return String(localized: "Connection error") }
         if !hasConfirmedApps { return String(localized: "App list unavailable") }
+        if isPreparingJIT { return String(localized: "Preparing Developer Disk Image…") }
+        if requiresJIT {
+            return mounting.coolisMounted ? String(localized: "Ready to enable JIT") : String(localized: "Developer Disk Image not ready")
+        }
         return String(localized: "Device connected")
     }
 
@@ -56,7 +66,7 @@ struct DeviceConnectionStatusView: View {
                     Button {
                         openLoopbackVPN()
                     } label: {
-                        Text(hasConnectedThroughLoopbackVPN ? "Open sing-box MT" : "Loopback VPN Setup")
+                        Text(hasConnectedThroughLoopbackVPN ? "Connect Loopback VPN" : "Loopback VPN Setup")
                             .font(.subheadline)
                             .foregroundStyle(.tint)
                             .multilineTextAlignment(.leading)
@@ -110,8 +120,21 @@ struct DeviceConnectionStatusView: View {
             isShowingLoopbackVPNSetup = true
             return
         }
-        openURL(URL(string: "sing-box://")!) { accepted in
-            if !accepted { isShowingLoopbackVPNSetup = true }
+        let callbackScheme = KeepAliveLiveActivity.isStandalone ? "stikdebug" : "livecontainer"
+        KeepAliveLiveActivity.openVPN(URL(string: "clashmi://connect")!, work: .vpnConnect) {
+            KeepAliveLiveActivity.openVPN(
+                URL(string: "localdevvpn://enable?scheme=\(callbackScheme)")!,
+                work: .vpnConnect,
+                detail: String(localized: "Allow the VPN connection if prompted, then return to StikDebug.")
+            ) {
+                KeepAliveLiveActivity.openVPN(
+                    URL(string: "sing-box://")!,
+                    work: .vpnConnect,
+                    detail: String(localized: "Select Loopback and tap the play icon in sing-box MT, then return.")
+                ) {
+                    isShowingLoopbackVPNSetup = true
+                }
+            }
         }
     }
 }

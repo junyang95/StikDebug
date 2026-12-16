@@ -7,6 +7,7 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
         case jit, script, stoppingScript, finishingJIT, jitComplete, jitFailed, attachFailed, detachFailed
         case scriptFinished, scriptFailed, scriptStopped
         case location, route
+        case vpnSetup, vpnConnect
 
         var title: String {
             switch self {
@@ -27,6 +28,8 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
             case .scriptStopped: return String(localized: "Script stopped")
             case .location: return String(localized: "Simulating location")
             case .route: return String(localized: "Simulating route")
+            case .vpnSetup: return String(localized: "Set up Loopback VPN")
+            case .vpnConnect: return String(localized: "Connect Loopback VPN")
             }
         }
 
@@ -40,6 +43,7 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
             case .scriptStopped: return "stop.circle.fill"
             case .location: return "location.fill"
             case .route: return "point.topleft.down.curvedto.point.bottomright.up"
+            case .vpnSetup, .vpnConnect: return "network"
             }
         }
 
@@ -51,6 +55,12 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
                 return String(localized: "Follow the prompts in Settings. Enter your device passcode there if asked.")
             case .appleTVCode:
                 return String(localized: "Enter the code shown on your Apple TV in StikDebug.")
+            case .vpnSetup:
+                return String(localized: "Save and select loopback.yaml in Clash Mi. Enable the connection toggle, then return.")
+            case .vpnConnect:
+                return String(localized: "If needed, enable the connection toggle in Clash Mi, then return to StikDebug.")
+            case .route:
+                return String(localized: "View route progress and controls in the Live Activity.")
             case .paired, .jitFailed, .attachFailed, .detachFailed, .scriptFailed, .scriptStopped:
                 return String(localized: "Return to StikDebug.")
             case .jitComplete, .scriptFinished:
