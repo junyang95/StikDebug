@@ -2,7 +2,7 @@
 
 ## JIT启动器 — integrated iOS app
 
-This branch adds **JIT启动器** (2.0.9, build 20), a standalone SwiftUI app integrating
+This branch adds **JIT启动器** (2.0.10, build 21), a standalone SwiftUI app integrating
 StikDebug's installed-app launch/JIT workflow and device tools, on-device pairing,
 the StikJIT engine, and [LocalDevVPN](https://github.com/jkcoxson/LocalDevVPN).
 Four tabs cover applications, the seven-step pairing guide, debugging tools, and
@@ -15,7 +15,13 @@ The application list shows only targets with `get-task-allow`, excludes the
 launcher itself, and loads their real icons from the device. An unavailable icon
 uses a fallback without preventing the rest of the list from loading.
 
-Version 2.0.9 adds an **offline device binding**. The signing service supplies
+Version 2.0.10 checks the paired device and developer image before suspending
+a target for JIT. It handles partial DDI query failures, rechecks an interrupted
+mount once, diagnoses failed VPN loopback connections and validates debugger
+handles. It also updates automatic script selection and external VPN setup.
+The bundled idevice archive, header and module map are unchanged.
+
+Version 2.0.9 introduced **offline device binding**. The signing service supplies
 `wowdevice.plist` for one device; the client verifies its signature using a fixed
 public key and matches it to the actual connected device's lockdown
 `UniqueDeviceID` on every newly opened paired tunnel, before device operations.
@@ -30,9 +36,10 @@ Both developer disk image (DDI) families remain included in the IPA; preparation
 copies and verifies the selected bundled files before mounting them.
 
 Version 2.0.6 adds an **External VPN** connection mode in Setup and Settings.
-Start LocalDevVPN with its default configuration, select External VPN, and check
-and prepare JIT. Compatible loopback VPNs exposing the same device endpoint are
-also usable. External mode never starts the built-in VPN; it checks the actual
+Choose External VPN to set up [Clash Mi](https://apps.apple.com/app/clash-mi/id6744321968)
+with the [StikDebug 3.4.0 loopback profile](https://github.com/StikDebug/StikDebug/blob/3.4.0/loopback.yaml).
+Existing LocalDevVPN installations and compatible loopback VPNs exposing
+`10.7.0.1` remain usable. External mode never starts the built-in VPN. It checks the actual
 paired device connection before device operations. An ordinary internet VPN is
 not sufficient.
 
@@ -96,7 +103,7 @@ The pairing guide follows this sequence: start on-device pairing, keep Wi-Fi on,
 open Settings, enter Privacy & Security, open Developer Mode, select Pair with
 Host → **StikDebug**, and enter the six-digit code from the launcher's notification.
 **StikDebug** is the advertised host name; the app remains **JIT启动器**. After
-pairing, use the built-in VPN or select External VPN after connecting LocalDevVPN,
+pairing, use the built-in VPN or connect a compatible external loopback VPN,
 then prepare JIT in the launcher.
 
 Run `xcodegen generate`, open `StikJIT.xcodeproj`, and select the **JITLauncher**

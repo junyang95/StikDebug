@@ -5,15 +5,6 @@ final class JITSession {
 
     typealias Tunnel = DeviceTunnel
 
-    private struct DebugSession {
-        var remoteServer: OpaquePointer?
-        var debugProxy: OpaquePointer?
-        func free() {
-            if let debugProxy { debug_proxy_free(debugProxy) }
-            if let remoteServer { remote_server_free(remoteServer) }
-        }
-    }
-
     private let pairingFilePath: String
     private let configuration: StikJIT.Configuration
 
@@ -30,14 +21,8 @@ final class JITSession {
         let tunnel = try makeTunnel()
         defer { tunnel.free() }
 
-        var remoteServer: OpaquePointer?
-        defer { if let remoteServer { remote_server_free(remoteServer) } }
-        try IdeviceFFI.check("failed to connect remote server") {
-            remote_server_connect_rsd(tunnel.adapter, tunnel.handshake, &remoteServer)
-        }
-        guard let remoteServer else {
-            throw StikJITError.device(code: -1, subCode: 0, message: "Remote server was not returned")
-        }
+        let remoteServer = try connectRemoteServer(over: tunnel)
+        defer { remote_server_free(remoteServer) }
 
         var deviceInfo: OpaquePointer?
         defer { if let deviceInfo { device_info_free(deviceInfo) } }
@@ -64,8 +49,8 @@ final class JITSession {
             guard let process = pointer?.pointee,
                   let pid = Int32(exactly: process.pid), pid > 0 else { return nil }
             let names = [process.real_app_name, process.name].compactMap { value -> String? in
-                guard let value else { return nil }
-                let name = String(cString: value).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let value, let text = String(validatingCString: value) else { return nil }
+                let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 return name.isEmpty ? nil : name
             }
             return StikJIT.RunningProcess(pid: pid, name: names.first ?? "PID \(pid)")
@@ -88,14 +73,25 @@ final class JITSession {
         let tunnel = try makeTunnel(cancellationCheck: cancellationCheck)
         defer { tunnel.free() }
 
-        let session = try connectDebugSession(over: tunnel)
-        defer { session.free() }
+        let remoteServer = try connectRemoteServer(over: tunnel)
+        defer { remote_server_free(remoteServer) }
+        try cancellationCheck()
+        var debugProxy: OpaquePointer?
+        defer { if let debugProxy { debug_proxy_free(debugProxy) } }
+        try IdeviceFFI.check("failed to connect debug proxy") {
+            debug_proxy_connect_rsd(tunnel.adapter, tunnel.handshake, &debugProxy)
+        }
+        guard let debugProxy else { throw StikJITError.debugProxyUnavailable }
 
-        guard let debugProxy = session.debugProxy else { throw StikJITError.debugProxyUnavailable }
-
-        debug_proxy_send_ack(debugProxy)
-        _ = try? sendCommand("QStartNoAckMode", over: debugProxy)
+        try cancellationCheck()
+        // Mode negotiation is best-effort upstream. Still require real handles
+        // and validate the replies to the subsequent attach and detach commands.
+        if let error = debug_proxy_send_ack(debugProxy) {
+            progress(IdeviceFFI.consume(error, fallback: "failed to send debugger acknowledgement").localizedDescription)
+        }
+        try sendCommand("QStartNoAckMode", over: debugProxy, negotiationLog: progress)
         debug_proxy_set_ack_mode(debugProxy, 0)
+        try cancellationCheck()
 
         switch mode {
         case .script:
@@ -146,30 +142,37 @@ final class JITSession {
         try tunnelFactory.makeTunnel(cancellationCheck: cancellationCheck)
     }
 
-    private func connectDebugSession(over tunnel: Tunnel) throws -> DebugSession {
-        var session = DebugSession()
-        var succeeded = false
-        defer { if !succeeded { session.free() } }
-        try IdeviceFFI.check("failed to connect remote server") {
-            remote_server_connect_rsd(tunnel.adapter, tunnel.handshake, &session.remoteServer)
+    private func connectRemoteServer(over tunnel: Tunnel) throws -> OpaquePointer {
+        var server: OpaquePointer?
+        if let error = remote_server_connect_rsd(tunnel.adapter, tunnel.handshake, &server) {
+            if let server { remote_server_free(server) }
+            throw IdeviceFFI.consume(error, fallback: "failed to connect remote server")
         }
-        try IdeviceFFI.check("failed to connect debug proxy") {
-            debug_proxy_connect_rsd(tunnel.adapter, tunnel.handshake, &session.debugProxy)
+        guard let server else {
+            throw StikJITError.device(code: -1, subCode: 0, message: "Remote server was not returned")
         }
-        succeeded = true
-        return session
+        return server
     }
 
     @discardableResult
-    private func sendCommand(_ command: String, over debugProxy: OpaquePointer) throws -> String? {
-        guard let handle = command.withCString({ debugserver_command_new($0, nil, 0) }) else { return nil }
+    private func sendCommand(_ command: String, over debugProxy: OpaquePointer,
+                             negotiationLog: ((String) -> Void)? = nil) throws -> String? {
+        guard let handle = command.withCString({ debugserver_command_new($0, nil, 0) }) else {
+            throw StikJITError.device(code: -1, subCode: 0, message: "Failed to create debugger command")
+        }
         defer { debugserver_command_free(handle) }
         var response: UnsafeMutablePointer<CChar>?
         defer { if let response { idevice_string_free(response) } }
-        try IdeviceFFI.check("debugserver command failed") {
-            debug_proxy_send_command(debugProxy, handle, &response)
+        if let error = debug_proxy_send_command(debugProxy, handle, &response) {
+            let failure = IdeviceFFI.consume(error, fallback: "debugserver command failed")
+            guard let negotiationLog else { throw failure }
+            negotiationLog("\(command) \(failure.localizedDescription)")
+            return nil
         }
         guard let response else { return nil }
-        return String(cString: response)
+        guard let text = String(validatingCString: response) else {
+            throw StikJITError.device(code: -1, subCode: 0, message: "Invalid UTF-8 in debugger response")
+        }
+        return text
     }
 }

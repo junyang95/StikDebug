@@ -73,6 +73,23 @@ enum ScriptLibraryTests {
                     }
                 }
             }),
+            ("Universal mappings override the default but respect explicit assignments", {
+                try withLibrary { library, _, _, _, _ in
+                    library.setDefault("bundled:legacy.js")
+                    for name in ["Andarium", "Husk", "Utsuro", "Henge", "Swipterm", "MeloCafe", "MeloCafé"] {
+                        let app = application(name)
+                        let selected = try library.scriptData(for: app, osMajorVersion: 26)
+                        try expect(selected.name == "universal.js" && !selected.requiresScript,
+                                   "Incorrect universal script policy for \(name)")
+                        library.assign("bundled:maciOS.js", to: app.id)
+                        try expect(library.selectedScript(for: app).name == "maciOS.js", "Ignored assignment for \(name)")
+                        library.assign(nil, to: app.id)
+                        try expect(library.selectedScript(for: app).name == "universal.js", "Failed to restore \(name)")
+                    }
+                    try expect(library.selectedScript(for: application("Husk Notes")).name == "legacy.js",
+                               "Partial name matched a script assignment")
+                }
+            }),
             ("Air and Amethyst require their script on iOS 26 and 27 without forcing unrelated apps", {
                 try withLibrary { library, _, _, _, _ in
                     library.setDefault("bundled:legacy.js")

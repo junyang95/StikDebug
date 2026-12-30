@@ -46,9 +46,12 @@ final class LauncherModel: ObservableObject {
         DeviceConnectionPolicy.canAttempt(mode: connectionMode, builtInConnected: vpn.isConnected)
     }
     var isDeviceConnectionReady: Bool {
-        DeviceConnectionPolicy.isReady(mode: connectionMode, builtInConnected: vpn.isConnected, external: externalConnection)
+        guard !isRecheckingConnection else { return false }
+        return DeviceConnectionPolicy.isReady(mode: connectionMode, builtInConnected: vpn.isConnected, external: externalConnection)
     }
+    var isRecheckingConnection: Bool { foregroundCheck != nil }
     var connectionStatusKey: String {
+        if isRecheckingConnection { return "progress.checking_connection" }
         guard connectionMode == .external else { return vpn.status.localizationKey }
         switch externalConnection.phase {
         case .unverified: return "connection.external.unverified"
@@ -81,6 +84,8 @@ final class LauncherModel: ObservableObject {
     private let worker = DispatchQueue(label: "com.stik.JITLauncher.device", qos: .userInitiated)
     private var observation: AnyCancellable?
     private var isForeground = true
+    @Published private var foregroundCheck: ForegroundConnectionCheck?
+    private var foregroundCheckToken: LauncherOperationToken?
     private var preparationGeneration = 0
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var operationExpired = false
@@ -117,6 +122,7 @@ final class LauncherModel: ObservableObject {
         wifiObservation = wifi.$state.removeDuplicates().sink { [weak self] state in
             guard let self else { return }
             self.wifiState = state
+            if state == .available { self.checkOnForegroundIfReady() }
             guard state == .unavailable else { return }
             // Restoring the real location is recovery and can keep using an
             // existing local tunnel even when internet/Wi-Fi is unavailable.
@@ -130,7 +136,10 @@ final class LauncherModel: ObservableObject {
         pairing.connectionIsAvailable = { [weak self] in self?.isWiFiAvailable == true }
         pairing.canStart = { [weak self] in
             guard let self else { return false }
-            return self.isForeground && self.isWiFiAvailable && !self.isBusy && !self.vpn.isBusy && !self.console.isRunning && !self.locationIsSimulated
+            guard self.isForeground, self.isWiFiAvailable, !self.isBusy, !self.vpn.isBusy,
+                  !self.console.isRunning, !self.locationIsSimulated else { return false }
+            self.cancelForegroundCheck()
+            return true
         }
         pairing.didComplete = { [weak self] url, hostAltIRK in
             guard let self else { return }
@@ -145,11 +154,26 @@ final class LauncherModel: ObservableObject {
             self.invalidatePreparation()
             self.successMessage = self.localized("pairing.on_device.complete")
         }
-        connectionPathMonitor.pathUpdateHandler = { [weak self] _ in
+        connectionPathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer { self.hasObservedConnectionPath = true }
-                guard self.hasObservedConnectionPath, self.connectionMode == .external else { return }
+                guard self.hasObservedConnectionPath else { return }
+                // Until a backgrounded app is active again it has no verified
+                // state to publish. Keep its pending request for a fresh check.
+                if !self.isForeground, self.foregroundCheck != nil { return }
+                if path.status == .satisfied, let check = self.newConnectionCheck() {
+                    self.scheduleConnectionCheck(check)
+                    self.wifi.refresh()
+                    await self.refreshState()
+                    return
+                }
+                guard self.connectionMode == .external else {
+                    // A route change can leave the owned VPN marked connected.
+                    // Its status and Wi-Fi observers handle actual disconnection.
+                    self.invalidateConnectionPath()
+                    return
+                }
                 let cancelOperation = !self.isBusy || self.operationRequiresWiFi
                 let hadConnection = self.isDeviceConnectionReady || self.isPrepared || self.console.isRunning || (self.isBusy && cancelOperation)
                 self.invalidatePreparation(cancelOperation: cancelOperation)
@@ -181,7 +205,6 @@ final class LauncherModel: ObservableObject {
         // needs to invalidate the path, otherwise VPN consent can race .checking.
         guard !isForeground else { return }
         isForeground = true
-        if connectionMode == .external { invalidatePreparation(cancelOperation: false) }
         wifi.refresh()
     }
 
@@ -213,7 +236,94 @@ final class LauncherModel: ObservableObject {
             pairingFileName = nil
             invalidatePreparation()
         }
-        if connectionMode == .builtIn { await vpn.refresh() }
+        let ticket = isForeground ? foregroundCheck?.id : nil
+        if connectionMode == .builtIn {
+            guard !vpn.isBusy else {
+                if ticket != nil && foregroundCheckToken == nil { cancelForegroundCheck() }
+                return
+            }
+            await vpn.refresh()
+        }
+        if let ticket { checkOnForegroundIfReady(refreshedRoute: ticket) }
+    }
+
+    private var canCheckOnForeground: Bool {
+        isForeground && isWiFiAvailable && developerModeConfirmed && !isBusy && !pairing.isRunning
+            && !console.isRunning && !console.isStopping && store.hasRecord
+            && (connectionMode == .external || (!vpn.isBusy && vpn.isConnected && vpn.errorMessage == nil))
+    }
+
+    private func newConnectionCheck() -> ForegroundConnectionCheck? {
+        ForegroundConnectionCheck(mode: connectionMode, prepared: isPrepared,
+                                  external: externalConnection, idle: canCheckOnForeground)
+    }
+
+    private func scheduleConnectionCheck(_ check: ForegroundConnectionCheck) {
+        invalidateConnectionPath()
+        foregroundCheck = check
+        externalConnection.invalidate()
+        // Keep the application list, but only a fresh signed query can restore readiness.
+        isPrepared = false
+        progressKey = "progress.idle"
+    }
+
+    private func cancelForegroundCheck() {
+        if foregroundCheckToken != nil && externalConnection.phase == .checking { externalConnection.invalidate() }
+        foregroundCheckToken?.cancel()
+        foregroundCheckToken = nil
+        foregroundCheck = nil
+    }
+
+    private func invalidateConnectionPath() {
+        cancelForegroundCheck()
+        iconToken.cancel()
+        iconToken = LauncherOperationToken()
+        iconRequests.removeAll()
+        #if !targetEnvironment(simulator)
+        StikJIT.invalidateConnectionCache()
+        #endif
+    }
+
+    /// Revalidate an existing setup without touching VPN preferences, mounting a
+    /// DDI, or launching work. Manual actions always supersede this silent check.
+    private func checkOnForegroundIfReady(refreshedRoute: UUID? = nil) {
+        #if !targetEnvironment(simulator)
+        guard isForeground, foregroundCheck?.beginIfReady(refreshedRoute: refreshedRoute,
+                                                         wifiAvailable: isWiFiAvailable) == true,
+              let check = foregroundCheck else { return }
+        guard canCheckOnForeground else { cancelForegroundCheck(); return }
+        let token = LauncherOperationToken()
+        foregroundCheckToken = token
+        let external = connectionMode == .external ? externalConnection.beginChecking() : nil
+        let record = store.fileURL
+        Task { [weak self] in
+            guard let self else { return }
+            let mounted: Bool
+            do {
+                mounted = try await self.onDeviceWorker {
+                    try token.check()
+                    if check.verifyMount {
+                        return try StikJIT.isDDIMounted(pairingFile: record, cancellationCheck: token.check)
+                    }
+                    try LauncherEngine.checkDeviceConnection(record: record, cancellationCheck: token.check)
+                    return false
+                }
+            } catch {
+                guard self.foregroundCheck?.acceptsResponse(for: check.id) == true else { return }
+                self.cancelForegroundCheck()
+                if !(error is CancellationError) {
+                    self.appendLog(self.localized("error.connection_failed") + "\n" + error.localizedDescription)
+                }
+                return
+            }
+            guard self.foregroundCheck?.acceptsResponse(for: check.id) == true else { return }
+            defer { self.cancelForegroundCheck() }
+            guard self.canCheckOnForeground else { return }
+            if let external, !self.externalConnection.recordPairedDeviceResponse(for: external) { return }
+            self.isPrepared = mounted
+            self.progressKey = mounted ? "progress.ready" : "progress.idle"
+        }
+        #endif
     }
 
     /// Opening setup only navigates; pairing and VPN remain explicit actions.
@@ -364,8 +474,11 @@ final class LauncherModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription; return }
         let record = store.fileURL
         let cache = cacheDirectory
-        perform(progress: "progress.enabling_jit", failure: "error.jit_failed") { report, checkCancelled in
-            try LauncherEngine.enable(pid: pid, record: record, cache: cache, script: configuration, report: report, cancellationCheck: checkCancelled)
+        perform(progress: "progress.checking_device", failure: "error.jit_failed") { report, checkCancelled in
+            let ready = try LauncherApplicationLaunch.checkReadiness(checkCancelled: checkCancelled) { check in
+                try LauncherEngine.prepare(record: record, cache: cache, report: report, cancellationCheck: check)
+            }
+            try LauncherEngine.enable(pid: pid, prepared: ready, script: configuration, report: report, cancellationCheck: checkCancelled)
             return .enabled
         }
     }
@@ -409,7 +522,9 @@ final class LauncherModel: ObservableObject {
             let data: Data?
             do {
                 try token.check()
-                data = ApplicationIconThumbnail.make(try LauncherEngine.applicationIcon(app.id, record: record))
+                data = try LauncherEngine.withCancellation(token) {
+                    ApplicationIconThumbnail.make(try LauncherEngine.applicationIcon(app.id, record: record))
+                }
             } catch { data = nil }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.iconRequests[app.id] == request else { return }
@@ -443,14 +558,19 @@ final class LauncherModel: ObservableObject {
     }
 
     func enteredBackground() {
+        guard isForeground else { return }
+        let check = newConnectionCheck()
         isForeground = false
         requestedApplication = nil
         console.stop()
         if operationToken?.leaveForeground() == true { operationTask?.cancel() }
-        if connectionMode == .external { invalidatePreparation(cancelOperation: false) }
-        iconToken.cancel()
-        iconToken = LauncherOperationToken()
-        iconRequests.removeAll()
+        if let check {
+            scheduleConnectionCheck(check)
+        } else if connectionMode == .external {
+            invalidatePreparation(cancelOperation: false)
+        } else {
+            invalidateConnectionPath()
+        }
         // Already-started brief device work retains its finite background task.
         // Pending connection checks and queued icon reads cannot start new work.
     }
@@ -468,15 +588,19 @@ final class LauncherModel: ObservableObject {
         catch { errorMessage = error.localizedDescription; return }
         let record = store.fileURL
         let cache = cacheDirectory
-        perform(progress: enableJIT ? "progress.enabling_jit" : "progress.launching_app", failure: "error.launch_failed") { report, checkCancelled in
+        perform(progress: enableJIT ? "progress.checking_device" : "progress.launching_app", failure: "error.launch_failed") { report, checkCancelled in
             let pid = try LauncherApplicationLaunch.run(
-                enableJIT: enableJIT,
-                launch: { try LauncherEngine.launch(app.bundleIdentifier, record: record, suspended: $0) },
+                script: script,
+                prepare: { check in
+                    try LauncherEngine.prepare(record: record, cache: cache, report: report, cancellationCheck: check)
+                },
+                launch: { suspended in
+                    report("progress.launching_app", nil)
+                    return try LauncherEngine.launch(app.bundleIdentifier, record: record, suspended: suspended)
+                },
                 checkCancelled: checkCancelled,
-                enable: { pid in
-                    if let script {
-                        try LauncherEngine.enable(pid: pid, record: record, cache: cache, script: script, report: report, cancellationCheck: checkCancelled)
-                    }
+                enable: { pid, script, ready in
+                    try LauncherEngine.enable(pid: pid, prepared: ready, script: script, report: report, cancellationCheck: checkCancelled)
                 },
                 resume: { try LauncherEngine.resume($0, record: record) }
             )
@@ -610,15 +734,13 @@ final class LauncherModel: ObservableObject {
     }
 
     private func invalidatePreparation(cancelOperation: Bool = true) {
+        invalidateConnectionPath()
         externalConnection.invalidate()
         if cancelOperation {
             preparationGeneration += 1
             operationToken?.cancel()
             operationTask?.cancel()
         }
-        iconToken.cancel()
-        iconToken = LauncherOperationToken()
-        iconRequests.removeAll()
         iconAttempts.removeAll()
         iconCacheOrder.removeAll()
         applicationIcons.removeAll()
@@ -638,6 +760,7 @@ final class LauncherModel: ObservableObject {
     private func perform(progress: String, failure: String, requireWiFi: Bool = true,
                          willRun: (() -> Void)? = nil,
                          work: @escaping (@escaping LauncherEngine.Report, @escaping () throws -> Void) throws -> LauncherResult) {
+        cancelForegroundCheck()
         isBusy = true
         operationWiFiInterrupted = false
         operationRequiresWiFi = requireWiFi
@@ -645,7 +768,7 @@ final class LauncherModel: ObservableObject {
         progressFraction = nil
         progressDetail = nil
         operationExpired = false
-        appendLog(localized(progress))
+        appendLog(localized(progressKey))
         let generation = preparationGeneration
         let operation = UUID()
         let token = LauncherOperationToken()
@@ -685,9 +808,10 @@ final class LauncherModel: ObservableObject {
                 }
                 try token.check()
                 try Task.checkCancellation()
+                if self.progressKey != progress { self.appendLog(self.localized(progress)) }
                 self.progressKey = progress
                 willRun?()
-                result = .success(try await self.onDeviceWorker { [weak self] in
+                result = .success(try await self.onDeviceWorker(token: token) { [weak self] in
                     try token.beginWork()
                     return try work({ key, fraction in
                         DispatchQueue.main.async { [weak self] in
@@ -699,6 +823,7 @@ final class LauncherModel: ObservableObject {
                                 self.progressFraction = fraction
                                 self.progressDetail = DDIDownloadProgress(String(key.dropFirst(4)))?.displayText
                             } else {
+                                if self.progressKey != key { self.appendLog(self.localized(key)) }
                                 self.progressKey = key
                                 self.progressFraction = fraction
                                 self.progressDetail = nil
@@ -712,9 +837,14 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    private func onDeviceWorker<T>(_ work: @escaping () throws -> T) async throws -> T {
+    private func onDeviceWorker<T>(token: LauncherOperationToken? = nil, _ work: @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            worker.async { continuation.resume(with: Result { try work() }) }
+            worker.async {
+                continuation.resume(with: Result {
+                    guard let token else { return try work() }
+                    return try LauncherEngine.withCancellation(token, work)
+                })
+            }
         }
     }
 
@@ -809,7 +939,9 @@ final class LauncherModel: ObservableObject {
             // A failed native operation may mean the external route disappeared.
             let externalConnectionFailed = mode == .external && !(error is CancellationError)
             if externalConnectionFailed { invalidatePreparation(cancelOperation: false) }
-            if failure == "error.preparation_failed" { self.isPrepared = false }
+            if failure == "error.preparation_failed" || error is LauncherApplicationLaunch.ReadinessError {
+                self.isPrepared = false
+            }
             self.progressKey = self.isPrepared ? "progress.ready" : "progress.idle"
             self.errorMessage = self.message(failure, error)
             if failure == "error.apps_failed" {
@@ -846,6 +978,14 @@ private enum LauncherOperationError: Error { case deviceRequired }
 private enum LauncherEngine {
     typealias Report = (String, Double?) -> Void
 
+    static func withCancellation<T>(_ token: LauncherOperationToken, _ work: () throws -> T) rethrows -> T {
+        #if targetEnvironment(simulator)
+        return try work()
+        #else
+        return try StikJIT.withConnectionCancellation({ try token.check() }, operation: work)
+        #endif
+    }
+
     static func checkDeviceConnection(record: URL, cancellationCheck: () throws -> Void) throws {
         #if targetEnvironment(simulator)
         throw LauncherOperationError.deviceRequired
@@ -872,22 +1012,24 @@ private enum LauncherEngine {
         #endif
     }
 
+    #if targetEnvironment(simulator)
+    struct PreparedDevice {}
+    #else
+    typealias PreparedDevice = StikJIT.PreparedJIT
+    #endif
+
+    @discardableResult
     static func prepare(record: URL, cache: URL, report: @escaping Report,
-                        cancellationCheck: @escaping () throws -> Void) throws {
+                        cancellationCheck: @escaping () throws -> Void) throws -> PreparedDevice {
         #if targetEnvironment(simulator)
         throw LauncherOperationError.deviceRequired
         #else
-        let result = StikJIT.prepareDevice(pairingFile: record, paths: .default(in: cache), progress: {
-            reportStage($0, report: report)
-        }, cancellationCheck: cancellationCheck)
-        try cancellationCheck()
-        switch result {
-        case .ready: return
-        case .unreachable(let reason), .preparationFailed(let reason):
+        do {
+            return try StikJIT.prepareJIT(pairingFile: record, ddiPaths: .default(in: cache), progress: {
+                reportStage($0, report: report)
+            }, cancellationCheck: cancellationCheck)
+        } catch StikJITError.deviceNotReady(let reason) {
             throw NSError(domain: "JITLauncher", code: 1, userInfo: [NSLocalizedDescriptionKey: reason])
-        @unknown default:
-            throw NSError(domain: "JITLauncher", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("error.preparation_failed", comment: "")])
         }
         #endif
     }
@@ -900,17 +1042,16 @@ private enum LauncherEngine {
         #endif
     }
 
-    static func enable(pid: Int32, record: URL, cache: URL, script: LauncherJITConfiguration, report: @escaping Report,
+    static func enable(pid: Int32, prepared: PreparedDevice, script: LauncherJITConfiguration, report: @escaping Report,
                        cancellationCheck: @escaping () throws -> Void) throws {
         #if targetEnvironment(simulator)
         throw LauncherOperationError.deviceRequired
         #else
+        report("progress.enabling_jit", nil)
         report("log:Selected JIT script: \(script.name); application requires script: \(script.requiresScript).", nil)
-        try StikJIT.enableJIT(targetPID: pid, pairingFile: record, ddiPaths: .default(in: cache),
-                             script: .customBase64(script.data.base64EncodedString()),
-                             forceScript: script.requiresScript,
-                             preparationProgress: { reportStage($0, report: report) },
-                             progress: { report("log:" + $0, nil) }, cancellationCheck: cancellationCheck)
+        try prepared.enable(targetPID: pid, script: .customBase64(script.data.base64EncodedString()),
+                            forceScript: script.requiresScript,
+                            progress: { report("log:" + $0, nil) }, cancellationCheck: cancellationCheck)
         #endif
     }
 
@@ -1004,6 +1145,7 @@ private enum LauncherEngine {
     private static func reportStage(_ stage: StikJIT.PreparationStage, report: Report) {
         switch stage {
         case .checkingReachability: report("progress.checking_device", nil)
+        case .connectionDiagnostic(let detail): report("log:" + detail, nil)
         case .checkingDDI: report("progress.checking_ddi", nil)
         case .installingDDI(let fraction, let status): report("ddi:" + status, fraction)
         case .mountingDDI(let fraction): report("progress.mounting_ddi", fraction)

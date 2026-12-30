@@ -67,9 +67,7 @@ struct LauncherSettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if !model.isWiFiAvailable { Text(LocalizedStringKey(model.wifiStatusKey)) }
                     if model.connectionMode == .external {
-                        Text("connection.external.instructions")
-                        Text("connection.external.configuration")
-                        Text("connection.external.verification_note")
+                        ExternalVPNGuide()
                     } else {
                         Text("vpn.local_only")
                     }

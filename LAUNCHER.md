@@ -12,7 +12,12 @@ The display name is **JIT启动器**, or **JIT啟動器** in Traditional Chinese
 Simplified Chinese, and Traditional Chinese interfaces follow the system or the
 app's language preference in iOS Settings.
 
-## Current release: 2.0.9 (20)
+## Current release 2.0.10 (21)
+
+The launcher now verifies the connection and mounted developer image before
+suspending a target for JIT. It also checks debugger handles, diagnoses local
+VPN failures and recognizes six more application names. The idevice archive,
+header, module map, bundled DDI files and JavaScript files remain unchanged.
 
 Version 2.0.9 binds the package to one device with a signed offline credential.
 Each new paired tunnel verifies that credential and compares its device identifier
@@ -177,14 +182,18 @@ Settings:
 - **Built-in VPN** (default): tap **Connect VPN and prepare JIT** and approve the
   system VPN configuration prompt. Preparation waits for the owned tunnel to
   connect. If it is already connected, use **Check and prepare JIT**.
-- **External VPN**: first connect LocalDevVPN with its default configuration (or
-  another compatible loopback VPN), return to the launcher, select External VPN,
-  then tap **Check and prepare JIT**. Settings also provides an external connection
-  check. This mode does not create, start, or disconnect VPN profiles.
+- **External VPN** offers links to [Clash Mi](https://apps.apple.com/app/clash-mi/id6744321968)
+  and the [reviewed StikDebug profile](https://github.com/StikDebug/StikDebug/blob/a70698fb4d720c8dfcbe98b444e28ebfb8fe2b36/loopback.yaml).
+  Tap the import button, save and select `loopback.yaml` in Clash Mi, then enable
+  the VPN there. You can also use an existing LocalDevVPN default configuration
+  or another compatible loopback VPN. Return to the launcher and tap **Check
+  and prepare JIT**. Settings also has a connection check. The launcher does
+  not start or disconnect external VPN profiles.
 
-The external route must expose the paired device at `10.7.0.1:49152`; arbitrary
-internet VPNs and custom LocalDevVPN peer addresses are not supported by this
-release. The app cannot read another app’s VPN status. A successful paired
+The external route must expose the paired device at `10.7.0.1`. The launcher
+looks up the local `_remotepairing._tcp` service for its port and falls back to
+`49152`. Only local registrations are considered. Discovery never changes the
+target IP. The app cannot read another app’s VPN status. A successful paired
 device-service handshake validates the connection; a TCP connection alone is not
 proof. The check also verifies the offline credential against the actual target's
 lockdown UDID, without contacting a website. A status check never authorizes a
@@ -209,6 +218,40 @@ running-process selection remain available under Tools → Processes; refresh af
 an app restarts because its PID changes. Invalid PIDs and the launcher's own
 process are rejected.
 
+JIT launches and manual PID requests perform a fresh preparation check with a
+20-second deadline on the device worker. A native call may take longer to
+return. An expired or invalidated result cannot authorize a suspended launch.
+After launch, attach uses the preparation result immediately and verifies its
+own paired connection. If attach fails or is cancelled, the launcher attempts
+to resume the returned PID once. Plain launches skip the JIT readiness check.
+
+### Connection recovery
+
+The launcher adapts [StikDebug 3.4.0](https://github.com/StikDebug/StikDebug/releases/tag/3.4.0)
+to its per-operation connections. A failed local TCP probe gets one more probe
+after 600 ms with fresh port discovery. A reset (54) or refusal (61) during
+Remote Pairing gets one fresh handshake after 600 ms. A device socket I/O failure
+can also retry after 1.5 and 3 seconds. If the pairing service still responds to
+TCP after these failures, the launcher permits one final attempt after 3 seconds.
+Each failed attempt releases its handles. The launcher checks the credential and
+the connected device's identity before using the new tunnel for protected work.
+It never repeats a mount, application launch or debugger command to recover a
+connection. Pairing files and VPN preferences remain intact.
+
+When both TCP probes fail at `10.7.0.1`, a temporary listener checks whether
+a random challenge returns through the VPN within one second. A match points
+to an unreachable Remote Pairing service. A missing reply suggests checking
+the VPN and Wi-Fi. If the diagnostic cannot run, the original network guidance
+remains. The test exchanges no pairing data and cannot mark the device ready.
+
+Returning from the background or changing an active route triggers a read-only
+check for an idle, previously verified session. A previously prepared device
+must pass a fresh mount check before the launcher marks it ready. Manual work
+or another connection change supersedes stale results. On persistent failures,
+look for the TCP port, RPPairing attempt and DDI stage in the operation log.
+Reconnect Wi-Fi and the local VPN first. For repeated pairing resets, generate a
+fresh Remote Pairing file for this device and import it. Keep pairing data private.
+
 ### Bundled DDI installation and recovery
 
 `Resources/DDIAssets.json` pins the DDI release to
@@ -227,6 +270,12 @@ two subdirectories:
 
 The eight files total 33,239,188 bytes (about 31.7 MiB before IPA compression).
 Normal preparation first checks whether the system already has a mounted DDI.
+On iOS 26.4 and later, an empty or failed Cryptex query falls back to the image
+mounter. Only the mounted-device list treats codes 14 and 29 as an empty list.
+If a mount request fails, a new authenticated connection checks
+the actual mount state once. A confirmed mount can proceed. Otherwise the
+original error is retained, with cancellation and authorization failures taking
+precedence.
 When mounting is needed, it reuses a valid local cache or copies the selected
 family from the framework bundle into a temporary directory. Every file must
 match the catalog's size and hash before cache replacement begins. A completion
@@ -353,9 +402,10 @@ launcher does not retrofit an app's allocator. See [INTEGRATION.md](INTEGRATION.
 for the target-side JIT protocol.
 
 The app bundles StikDebug's `universal.js`, `legacy.js`, `Geode.js`, and `maciOS.js`.
-Script selection uses this order: an explicit assignment for the app, the upstream
-app-name mapping, then the user's default script. It is no longer fixed to the
-universal script. Bundled scripts are read-only; Tools → Scripts supports viewing,
+Explicit assignments take priority over the upstream app-name mapping, followed
+by the user's default script. Andarium, Husk, Utsuro, Henge, Swipterm and
+MeloCafe now map to `universal.js`. The MeloCafé spelling remains supported.
+Bundled scripts are read-only. Tools → Scripts supports viewing,
 creating, importing, editing, deleting, and choosing a default. Custom scripts are
 UTF-8 `.js` files, at most 1 MiB each, with at most 100 custom files. Imports reject
 file names containing path separators, symlinks, NUL bytes, and invalid text;
@@ -474,6 +524,9 @@ Run `scripts/test-device-connection.sh` for connection-mode admission, external
 validation and invalidation checks. Run `scripts/test-device-connection-probe.sh`
 for bounded endpoint prechecks, cancellation, and ensuring TCP success alone
 cannot substitute for paired-device validation (host tunnel boundary is stubbed).
+Run `scripts/test-remote-pairing-port.sh` to check local discovery cache expiry,
+fallback and concurrent invalidation. Run `scripts/test-device-binding.sh` for
+handshake retry timing, failure cleanup, cancellation and fresh identity checks.
 Run `scripts/test-wifi-requirement.sh` for Wi-Fi/cellular/VPN admission and
 monitor refresh, stale-callback, disconnection and cancellation lifecycle checks.
 Run `scripts/test-ddi-downloads.sh` for entirely local catalog/package completeness,
@@ -484,8 +537,10 @@ Run `scripts/test-launcher.sh` for host-side storage/input/protocol checks.
 `bash scripts/test-universal-protocol.sh` for automatic mode selection, Air/
 Amethyst compatibility, and simulated bootstrap/extension/allocator handshakes.
 The protocol test requires Node.js and does not replace physical-device JIT QA.
-Run `scripts/test-launcher-operations.sh` for operation cancellation and stale
-completion checks. These checks and successful builds do not establish
+Run `scripts/test-ddi-session.sh` for both query paths and interrupted mounts,
+`scripts/test-jit-session.sh` for debugger handle cleanup and response errors,
+and `scripts/test-launcher-operations.sh` for the readiness deadline, suspension,
+cancellation and recovery. These checks and successful builds do not establish
 physical-device acceptance.
 
 Physical-device verification remains required for VPN consent and extension
@@ -507,7 +562,7 @@ RPPairing validator, and replaced atomically. On-device host identity metadata i
 stored with its record. Private pairing contents and PINs are not logged.
 
 The embedded VPN keeps upstream endpoints `10.7.1.1/32` (interface) and
-`10.7.0.1/32` (peer), matching `10.7.0.1:49152` for device services. It manages only
+`10.7.0.1/32` (peer), with port 49152 as the fallback. It manages only
 profiles for this app's extension. User-editable routes and control of unrelated
 VPN profiles are not part of the integration.
 

@@ -19,16 +19,23 @@ final class DDISession {
 
     private let pairingFilePath: String
     private let configuration: StikJIT.Configuration
+    private let cancellationCheck: () throws -> Void
+    private let report: (String) -> Void
 
-    init(pairingFilePath: String, configuration: StikJIT.Configuration) {
+    init(pairingFilePath: String, configuration: StikJIT.Configuration,
+         cancellationCheck: @escaping () throws -> Void = {},
+         report: @escaping (String) -> Void = { _ in }) {
         self.pairingFilePath = pairingFilePath
         self.configuration = configuration
+        self.cancellationCheck = cancellationCheck
+        self.report = report
     }
 
     func isMounted() throws -> Bool {
         let tunnel = try makeTunnel()
         defer { tunnel.free() }
 
+        try cancellationCheck()
         if DDIMountMethod.current == .personalized {
             return try isLegacyDDIMounted(over: tunnel)
         }
@@ -36,67 +43,120 @@ final class DDISession {
         var installed: UnsafeMutablePointer<InstalledCryptexC>?
         let cryptexError = cryptexd_installed_ddi(tunnel.adapter, tunnel.handshake, &installed)
         defer { cryptexd_free_installed_cryptex(installed) }
-        if installed != nil {
-            if let cryptexError { idevice_error_free(cryptexError) }
-            return true
+        let queryError = cryptexError.map {
+            IdeviceFFI.consume($0, fallback: "failed to query installed DDI cryptex")
         }
+        try cancellationCheck()
+        if let queryError, queryError.isDDIAccessFailure { throw queryError }
+        if queryError == nil, installed != nil { return true }
 
-        if (try? isLegacyDDIMounted(over: tunnel)) == true {
-            if let cryptexError { idevice_error_free(cryptexError) }
-            return true
+        // Either service can establish the mount state. A successful empty
+        // result is meaningful even if the other service was unavailable.
+        do {
+            return try isLegacyDDIMounted(over: tunnel)
+        } catch let error as StikJITError {
+            try cancellationCheck()
+            if error.isDDIAccessFailure { throw error }
+            if let queryError { throw queryError }
+            return false
         }
-        if let cryptexError {
-            try IdeviceFFI.check("failed to query installed DDI cryptex") { cryptexError }
-        }
-        return false
     }
 
     private func isLegacyDDIMounted(over tunnel: Tunnel) throws -> Bool {
         var client: OpaquePointer?
+        defer { if let client { image_mounter_free(client) } }
         try IdeviceFFI.check("failed to connect to image mounter") {
             image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
         }
         guard let client else { throw StikJITError.debugProxyUnavailable }
-        defer { image_mounter_free(client) }
 
         var devices: UnsafeMutablePointer<plist_t?>?
         var deviceCount = 0
-        try IdeviceFFI.check("failed to fetch mounted devices") {
-            image_mounter_copy_devices(client, &devices, &deviceCount)
+        defer {
+            if let devices {
+                for index in 0..<deviceCount { plist_free(devices[index]) }
+                idevice_data_free(
+                    UnsafeMutableRawPointer(devices).assumingMemoryBound(to: UInt8.self),
+                    UInt(deviceCount * MemoryLayout<plist_t?>.stride))
+            }
         }
-        if let devices {
-            for index in 0..<deviceCount { plist_free(devices[index]) }
-            idevice_data_free(
-                UnsafeMutableRawPointer(devices).assumingMemoryBound(to: UInt8.self),
-                UInt(deviceCount * MemoryLayout<plist_t?>.stride))
+        try cancellationCheck()
+        let failure = image_mounter_copy_devices(client, &devices, &deviceCount).map {
+            IdeviceFFI.consume($0, fallback: "failed to fetch mounted devices")
+        }
+        try cancellationCheck()
+        if let error = failure {
+            // GetProhibited and ImageNotMounted mean an empty list only for
+            // this operation. Never reinterpret errors while opening a service.
+            if case .device(let code, _, _) = error, code == 14 || code == 29 { return false }
+            throw error
         }
         return deviceCount > 0
     }
 
-    func mountDDI(paths: DDIPaths, progress: @escaping (Double) -> Void) throws {
-        switch DDIMountMethod.current {
-        case .cryptex:
-            try installCryptexDDI(from: URL(fileURLWithPath: paths.manifestPath).deletingLastPathComponent().path, progress: progress)
-        case .personalized:
-            try mountPersonalizedDDI(paths: paths, progress: progress)
+    // Only an issued mount may have succeeded despite a failure response.
+    // Never recheck after an earlier pairing, file or service setup failure.
+    private struct MountRequestFailure: Error { let cause: StikJITError }
+
+    private func sendMount(_ fallback: String, _ request: () -> UnsafeMutablePointer<IdeviceFfiError>?) throws {
+        try cancellationCheck()
+        guard let pointer = request() else { return }
+        let error = IdeviceFFI.consume(pointer, fallback: fallback)
+        try cancellationCheck()
+        if error.isDDIAccessFailure { throw error }
+        throw MountRequestFailure(cause: error)
+    }
+
+    /// Preparation always requests verification. Direct SDK mounts only need
+    /// it when a mount was issued but success was never confirmed.
+    func mountDDI(paths: DDIPaths, verify: (() -> Void)? = nil,
+                  progress: @escaping (Double) -> Void) throws {
+        var mountError: StikJITError?
+        do {
+            switch DDIMountMethod.current {
+            case .cryptex:
+                try installCryptexDDI(from: URL(fileURLWithPath: paths.manifestPath).deletingLastPathComponent().path, progress: progress)
+            case .personalized:
+                try mountPersonalizedDDI(paths: paths, progress: progress)
+            }
+        } catch let failure as MountRequestFailure {
+            mountError = failure.cause
+            StikJIT.invalidateConnectionCache()
+            report("[DDI] " + NSLocalizedString("connection.recovery.ddi_verify", bundle: .main,
+                   value: "Mount did not confirm success. Checking the developer image on a new connection.",
+                   comment: "Verifying a failed mount request"))
         }
+        try cancellationCheck()
+        guard verify != nil || mountError != nil else { return }
+        verify?()
+        let mounted: Bool
+        do {
+            // isMounted opens and authorizes a fresh tunnel. Never replay a mount.
+            mounted = try isMounted()
+        } catch let error as StikJITError {
+            try cancellationCheck()
+            if error.isDDIAccessFailure { throw error }
+            throw mountError ?? error
+        }
+        try cancellationCheck()
+        guard mounted else { throw mountError ?? StikJITError.ddiNotMounted }
     }
 
     private func installCryptexDDI(from directoryPath: String, progress: @escaping (Double) -> Void) throws {
         progress(0)
         var assets: OpaquePointer?
+        defer { if let assets { cryptex1_assets_free(assets) } }
         try IdeviceFFI.check("failed to load DDI cryptex assets") {
             directoryPath.withCString { cryptex1_assets_load($0, &assets) }
         }
         guard let assets else {
             throw StikJITError.ddiFilesMissing("DDI cryptex assets could not be loaded from \(directoryPath)")
         }
-        defer { cryptex1_assets_free(assets) }
 
         let tunnel = try makeTunnel()
         defer { tunnel.free() }
 
-        try IdeviceFFI.check("failed to install DDI cryptex") {
+        try sendMount("failed to install DDI cryptex") {
             cryptexd_install_ddi(tunnel.adapter, tunnel.handshake, assets, nil)
         }
         progress(1)
@@ -113,16 +173,18 @@ final class DDISession {
         let uniqueChipID = try fetchUniqueChipID(over: tunnel)
 
         var client: OpaquePointer?
+        defer { if let client { image_mounter_free(client) } }
+        try cancellationCheck()
         try IdeviceFFI.check("failed to connect to image mounter") {
             image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
         }
         guard let client else { throw StikJITError.debugProxyUnavailable }
-        defer { image_mounter_free(client) }
 
         let progressBox = DDIProgressBox(progress)
         let context = Unmanaged.passUnretained(progressBox).toOpaque()
+        defer { withExtendedLifetime(progressBox) {} }
 
-        try IdeviceFFI.check("failed to mount personalized developer disk image") {
+        try sendMount("failed to mount personalized developer disk image") {
             imageData.withUnsafeBytes { imageBuffer in
                 trustcacheData.withUnsafeBytes { trustcacheBuffer in
                     manifestData.withUnsafeBytes { manifestBuffer in
@@ -159,20 +221,21 @@ final class DDISession {
 
     private func fetchUniqueChipID(over tunnel: Tunnel) throws -> UInt64 {
         var client: OpaquePointer?
+        defer { if let client { lockdownd_client_free(client) } }
         try IdeviceFFI.check("failed to connect to lockdownd") {
             lockdownd_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
         }
         guard let client else { throw StikJITError.debugProxyUnavailable }
-        defer { lockdownd_client_free(client) }
 
         var uniqueChipIDPlist: plist_t?
+        defer { if let uniqueChipIDPlist { plist_free(uniqueChipIDPlist) } }
+        try cancellationCheck()
         try IdeviceFFI.check("failed to query UniqueChipID") {
             "UniqueChipID".withCString { lockdownd_get_value(client, $0, nil, &uniqueChipIDPlist) }
         }
         guard let uniqueChipIDPlist else {
             throw StikJITError.device(code: -1, subCode: 0, message: "UniqueChipID was not returned by lockdownd")
         }
-        defer { plist_free(uniqueChipIDPlist) }
 
         var value: UInt64 = 0
         plist_get_uint_val(uniqueChipIDPlist, &value)
@@ -183,6 +246,26 @@ final class DDISession {
     }
 
     private func makeTunnel() throws -> Tunnel {
-        try DeviceTunnelFactory(pairingFilePath: pairingFilePath, configuration: configuration).makeTunnel()
+        try DeviceTunnelFactory(pairingFilePath: pairingFilePath, configuration: configuration, report: report)
+            .makeTunnel(cancellationCheck: cancellationCheck)
+    }
+}
+
+private extension StikJITError {
+    var isDDIAccessFailure: Bool {
+        switch self {
+        case .offlineDeviceBinding, .pairingFile: return true
+        case .device(_, _, let detail):
+            let message = detail.lowercased()
+            if detail.hasPrefix("[RPPairing file]") ||
+                ["access denied", "not authorized", "permission denied"].contains(where: message.contains) {
+                return true
+            }
+            switch ConnectionRecovery.Problem(detail: detail) {
+            case .rejected, .locked, .developerMode: return true
+            default: return false
+            }
+        default: return false
+        }
     }
 }

@@ -151,6 +151,89 @@ enum DeviceConnectionProbeTests {
             }, matches: { $0 is CancellationError })
             precondition(count == 2 && DeviceTools.attempts == 0)
         }
+        try run("Stale local pairing port is rediscovered before the second TCP probe") {
+            var ports: [UInt16] = []
+            var logs: [String] = []
+            let failure = try EndpointProbe.failureReason(address: "10.7.0.1", port: 49152, timeout: 5,
+                report: { logs.append($0) }, resolvePort: { _, _ in ports.isEmpty ? 49152 : 51001 },
+                connect: { host, port, timeout in
+                    precondition(host == "10.7.0.1" && timeout == (ports.isEmpty ? 5 : 1))
+                    ports.append(port)
+                    return port == 51001 ? nil : "unavailable"
+                }, loopback: { _, _ in preconditionFailure("Recovered probe started a diagnostic listener") })
+            precondition(failure == nil && ports == [49152, 51001])
+            precondition(logs.last?.contains("51001") == true)
+        }
+        try run("Cancelled route never opens another probe") {
+            var probes = 0
+            do {
+                _ = try EndpointProbe.failureReason(address: "10.7.0.1", port: 49152, timeout: 5,
+                    cancellationCheck: { if probes > 0 { throw CancellationError() } },
+                    resolvePort: { _, port in port },
+                    connect: { _, _, _ in probes += 1; return "unavailable" })
+                throw TestFailure.unexpected("Cancellation ignored")
+            } catch is CancellationError { precondition(probes == 1) }
+        }
+        try run("Custom hosts and reachable endpoints never start loopback diagnostics") {
+            for (host, error) in [("127.0.0.1", "offline"), ("10.7.0.1", nil)] {
+                let reason = try EndpointProbe.failureReason(address: host, port: 49152, timeout: 1,
+                    resolvePort: { _, port in port }, connect: { _, _, _ in error },
+                    loopback: { _, _ in preconditionFailure("Unexpected diagnostic listener") })
+                precondition(reason == error)
+            }
+        }
+        for outcome: LoopbackProbe.Outcome in [.verified, .unavailable, .inconclusive] {
+            try run("Only final TCP failure runs a diagnostic, \(outcome) cannot grant access") {
+                var probes = 0
+                var diagnostics = 0
+                var logs: [String] = []
+                let reason = try EndpointProbe.failureReason(address: "10.7.0.1", port: 49152, timeout: 1,
+                    report: { logs.append($0) }, resolvePort: { _, _ in 51001 },
+                    connect: { _, _, _ in probes += 1; return "offline" },
+                    loopback: { address, _ in
+                        precondition(address == "10.7.0.1" && probes == 2)
+                        diagnostics += 1
+                        return outcome
+                    })
+                let marker = "[VPN loopback=\(outcome.rawValue)]"
+                precondition(reason == "[TCP port=51001] \(marker) \(outcome.guidance) offline")
+                precondition(logs.last == marker && diagnostics == 1 && DeviceTools.attempts == 0)
+                precondition(LoopbackProbe.Outcome.verified.guidance != LoopbackProbe.Outcome.unavailable.guidance)
+            }
+        }
+        try run("Path change during the diagnostic discards its result") {
+            var cancelled = false
+            do {
+                _ = try EndpointProbe.failureReason(address: "10.7.0.1", port: 49152, timeout: 1,
+                    cancellationCheck: { if cancelled { throw CancellationError() } },
+                    report: { precondition(!$0.contains("loopback=")) },
+                    resolvePort: { _, port in port }, connect: { _, _, _ in "offline" },
+                    loopback: { _, _ in cancelled = true; return .verified })
+                throw TestFailure.unexpected("Late diagnostic published")
+            } catch is CancellationError { precondition(cancelled) }
+        }
+        try run("Main thread skips blocking loopback I/O") {
+            let result = try LoopbackProbe.check(address: "127.0.0.1", cancellationCheck: {})
+            precondition(result == .inconclusive)
+        }
+        run("Real TCP nonce round trip on localhost, with cancellation and fresh retry") {
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                defer { done.signal() }
+                var calls = 0
+                do {
+                    _ = try LoopbackProbe.check(address: "127.0.0.1") {
+                        calls += 1
+                        if calls == 2 { throw CancellationError() }
+                    }
+                    preconditionFailure("Cancellation ignored")
+                } catch is CancellationError { precondition(calls == 2) }
+                catch { preconditionFailure("Unexpected error: \(error)") }
+                let result = try? LoopbackProbe.check(address: "127.0.0.1", cancellationCheck: {})
+                precondition(result == .verified, "Unexpected loopback result \(String(describing: result))")
+            }
+            precondition(done.wait(timeout: .now() + 3) == .success)
+        }
         print("\(checks) device connection probe integration tests passed")
     }
 }

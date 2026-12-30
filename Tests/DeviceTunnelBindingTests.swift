@@ -13,6 +13,7 @@ public enum StikJIT {
 @_silgen_name("binding_test_reset") private func reset()
 @_silgen_name("binding_test_count") private func count(_ event: Int32) -> Int32
 @_silgen_name("binding_test_tunnel_mode") private func tunnelMode(_ mode: Int32)
+@_silgen_name("binding_test_socket_errors") private func socketErrors(_ message: UnsafePointer<CChar>, _ failedHandshakes: Int32)
 @_silgen_name("binding_test_identity_mode") private func identityMode(_ mode: Int32)
 @_silgen_name("binding_test_udid") private func actualUDID(_ value: UnsafePointer<CChar>)
 @_silgen_name("binding_test_adapter") private func adapterID() -> UInt
@@ -36,9 +37,41 @@ public enum StikJIT {
         }
         let approved = DeviceTunnelFactory(pairingFilePath: pairing.path, configuration: .default, credential: verifiedCredential)
         let production = DeviceTunnelFactory(pairingFilePath: pairing.path, configuration: .default)
+        let localVPN = StikJIT.Configuration(deviceAddress: "10.7.0.1", rsdPort: 49152)
+        let resetError = #"Socket(Os { code: 54, kind: ConnectionReset, message: "Connection reset by peer" })"#
+        let refusedError = #"Socket(Os { code: 61, kind: ConnectionRefused, message: "Connection refused" })"#
+        let socketIOError = "connect: device socket io failed"
+        var waits: [TimeInterval] = []
+        var credentialLoads = 0
+        var serviceChecks = 0
+        func recoveringFactory(_ configuration: StikJIT.Configuration, reachable: Bool = false) -> DeviceTunnelFactory {
+            var factory = DeviceTunnelFactory(pairingFilePath: pairing.path, configuration: configuration, credential: {
+                credentialLoads += 1
+                return try verifiedCredential()
+            })
+            factory.resolvePort = { _, port in port } // Never contact a real device.
+            factory.serviceReachable = { address, port in
+                precondition(address == localVPN.deviceAddress && port == localVPN.rsdPort)
+                serviceChecks += 1
+                return reachable
+            }
+            factory.retrySleep = { delay, _ in
+                // Each failed attempt must relinquish both handles before backoff.
+                precondition(count(1) == count(0) && count(2) == count(0))
+                waits.append(delay)
+            }
+            return factory
+        }
+        func expectSocketError(_ message: String, from factory: DeviceTunnelFactory) {
+            do { _ = try factory.makeTunnel(); preconditionFailure("Expected transport failure") }
+            catch StikJITError.device(let code, let subCode, let detail) {
+                precondition(code == 1 && subCode == 0 && detail.contains(message))
+            } catch { preconditionFailure("Unexpected error: \(error)") }
+        }
         var checks = 0
         func run(_ name: String, _ body: () throws -> Void) rethrows {
             reset(); "00008110-000A010203040506".withCString(actualUDID)
+            waits = []; credentialLoads = 0; serviceChecks = 0
             try body(); checks += 1; print("PASS \(name)")
         }
         func rejects(_ reason: OfflineDeviceBindingFailure, _ body: () throws -> Void) {
@@ -110,6 +143,127 @@ public enum StikJIT {
                 catch StikJITError.device {} catch { preconditionFailure("Unexpected \(error)") }
                 precondition(count(3) == 0 && count(6) == 0 && count(1) == (mode == 1 ? 0 : 1))
             }
+        }
+        for message in [resetError, refusedError] {
+            try run("Transient \(message) verifies identity on the replacement tunnel") {
+                message.withCString { socketErrors($0, 1) }
+                let tunnel = try recoveringFactory(localVPN).makeTunnel()
+                precondition(waits == [0.6] && count(0) == 2 && count(15) == 1 && serviceChecks == 0)
+                precondition(credentialLoads == 1 && count(12) == 1 && count(4) == 1)
+                precondition(UInt(bitPattern: tunnel.adapter!) == adapterID())
+                precondition(UInt(bitPattern: tunnel.handshake!) == handshakeID())
+                tunnel.free()
+                precondition(count(1) == 2 && count(2) == 2)
+            }
+        }
+        for (message, delays) in [(resetError, [0.6]), (refusedError, [0.6]), (socketIOError, [0.6, 1.5, 3.0])] {
+            run("Persistent \(message) exhausts only its allowed retries and preserves the error") {
+                message.withCString { socketErrors($0, 10) }
+                expectSocketError(message, from: recoveringFactory(localVPN))
+                let attempts = Int32(delays.count + 1)
+                precondition(waits == delays && count(0) == attempts && count(15) == attempts)
+                precondition(count(1) == attempts && count(2) == attempts && count(3) == 0 && credentialLoads == 0)
+                precondition(serviceChecks == (message == socketIOError ? 1 : 0))
+            }
+        }
+        try run("Device socket I/O can recover on the last allowed handshake") {
+            socketIOError.withCString { socketErrors($0, 3) }
+            try recoveringFactory(localVPN).makeTunnel().free()
+            precondition(waits == [0.6, 1.5, 3.0] && count(0) == 4 && count(1) == 4 && count(2) == 4)
+            precondition(credentialLoads == 1 && count(4) == 1 && count(15) == 3 && serviceChecks == 0)
+        }
+        run("Reachable service after repeated socket I/O failures permits only one additional attempt") {
+            socketIOError.withCString { socketErrors($0, 10) }
+            expectSocketError(socketIOError, from: recoveringFactory(localVPN, reachable: true))
+            precondition(waits == [0.6, 1.5, 3.0, 3.0] && serviceChecks == 1)
+            precondition(count(0) == 5 && count(1) == 5 && count(2) == 5 && count(15) == 5 && credentialLoads == 0)
+        }
+        run("Unrelated idevice 1/0 errors are never retried") {
+            let message = "pairing authentication failed"
+            message.withCString { socketErrors($0, 1) }
+            expectSocketError(message, from: recoveringFactory(localVPN))
+            precondition(waits.isEmpty && serviceChecks == 0 && count(0) == 1 && count(1) == 1 && count(2) == 1)
+        }
+        run("Custom device address retains single-attempt behavior") {
+            resetError.withCString { socketErrors($0, 1) }
+            expectSocketError(resetError, from: recoveringFactory(.default))
+            precondition(waits.isEmpty && count(0) == 1 && count(1) == 1 && count(2) == 1)
+        }
+        run("A reset reported by pairing-file read does not retry the handshake") {
+            resetError.withCString { socketErrors($0, 0) }
+            tunnelMode(4)
+            expectSocketError(resetError, from: recoveringFactory(localVPN))
+            precondition(waits.isEmpty && count(0) == 0 && count(11) == 1 && count(15) == 1)
+        }
+        run("A reset during identity verification fails closed without reconnecting") {
+            resetError.withCString { socketErrors($0, 0) }
+            identityMode(6)
+            rejects(.identityUnavailable) { _ = try recoveringFactory(localVPN).makeTunnel() }
+            precondition(waits.isEmpty && count(0) == 1 && count(1) == 1 && count(2) == 1 && count(3) == 1)
+        }
+        run("Cancellation during backoff prevents another handshake") {
+            resetError.withCString { socketErrors($0, 1) }
+            do {
+                _ = try recoveringFactory(localVPN).makeTunnel {
+                    if !waits.isEmpty { throw CancellationError() }
+                }
+                preconditionFailure("Cancellation ignored")
+            } catch is CancellationError {} catch { preconditionFailure("Unexpected \(error)") }
+            precondition(waits == [0.6] && count(0) == 1 && count(1) == 1 && count(2) == 1 && credentialLoads == 0)
+        }
+        try run("Nested service calls respect cancellation without blocking independent cleanup") {
+            try StikJIT.withConnectionCancellation({ throw CancellationError() }) {
+                do {
+                    _ = try approved.makeTunnel()
+                    preconditionFailure("Nested service ignored cancellation")
+                } catch is CancellationError {}
+                precondition(count(0) == 0)
+                try StikJIT.resumeProcess(pid: 4242, pairingFile: pairing)
+                precondition(count(7) == 1 && count(8) == SIGCONT)
+            }
+            try approved.makeTunnel().free()
+            precondition(count(4) == 1)
+        }
+        run("Invalid Remote Pairing data is not logged or retried") {
+            "Plist(missing field public_key, private-value)".withCString { socketErrors($0, 0) }
+            tunnelMode(4)
+            do {
+                _ = try recoveringFactory(localVPN).makeTunnel()
+                preconditionFailure("Bad record accepted")
+            } catch StikJITError.device(_, _, let detail) {
+                precondition(detail.contains("[RPPairing file]") && !detail.contains("private-value"))
+            } catch { preconditionFailure("Unexpected error: \(error)") }
+            precondition(waits.isEmpty && count(0) == 0)
+        }
+        run("Reset diagnostics report the latest port and attempt without exposing identifiers") {
+            resetError.withCString { socketErrors($0, 2) }
+            var factory = recoveringFactory(localVPN)
+            var ports: [UInt16] = [49152, 51002]
+            var events: [String] = []
+            factory.report = { events.append($0) }
+            factory.resolvePort = { _, _ in ports.removeFirst() }
+            do {
+                _ = try factory.makeTunnel()
+                preconditionFailure("Reset not propagated")
+            } catch StikJITError.device(_, _, let detail) {
+                precondition(detail.contains("[RPPairing port=51002 #2]") && detail.contains(resetError))
+                precondition(!detail.contains(pairing.path))
+            } catch { preconditionFailure("Unexpected error: \(error)") }
+            precondition(events.count == 1 && events[0].contains("49152") && events[0].contains("600 ms"))
+        }
+        run("Recovered tunnel still rejects a mismatched device") {
+            resetError.withCString { socketErrors($0, 1) }
+            "00008110-000a010203040507".withCString(actualUDID)
+            rejects(.deviceMismatch) { _ = try recoveringFactory(localVPN).makeTunnel() }
+            precondition(waits == [0.6] && credentialLoads == 1 && count(4) == 1)
+            precondition(count(0) == 2 && count(1) == 2 && count(2) == 2)
+        }
+        run("Recovered tunnel still requires a valid offline credential") {
+            resetError.withCString { socketErrors($0, 1) }
+            var factory = recoveringFactory(localVPN)
+            factory.credential = { throw OfflineDeviceBindingError.invalidSignature }
+            rejects(.invalidSignature) { _ = try factory.makeTunnel() }
+            precondition(waits == [0.6] && count(0) == 2 && count(1) == 2 && count(2) == 2 && count(3) == 0)
         }
         try run("Pairing-file setup remains accessible without an offline credential") {
             try production.validatePairingFile()

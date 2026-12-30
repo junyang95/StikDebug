@@ -67,6 +67,9 @@ extension StikJIT {
         return try DeviceTools.withRemoteServer(pairingFile, configuration) { server in
             try DeviceTools.withClient("process control", connect: { process_control_new(server, $0) }, free: process_control_free) { client in
                 var pid: UInt64 = 0
+                // A route or pairing change during connection setup cancels the
+                // launch. Once issued, always return the PID for possible cleanup.
+                try ConnectionRecovery.currentCheck?()
                 try IdeviceFFI.check("Failed to launch application") {
                     bundleIdentifier.withCString {
                         // Preserve a running app when bringing it to the foreground.
@@ -235,7 +238,9 @@ public final class DeviceLogSession: @unchecked Sendable {
         lock.unlock()
         guard shouldStart else { return }
         do {
-            try DeviceTools.withTunnel(pairingFile, configuration) { tunnel in
+            try DeviceTools.withTunnel(pairingFile, configuration, cancellationCheck: {
+                if self.isCancelled { throw CancellationError() }
+            }) { tunnel in
                 guard !isCancelled else { return }
                 try DeviceTools.withClient("system log relay", connect: {
                     syslog_relay_connect_rsd(tunnel.adapter, tunnel.handshake, $0)

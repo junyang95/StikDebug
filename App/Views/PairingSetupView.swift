@@ -240,12 +240,7 @@ struct PairingSetupView: View {
                     systemImage: "network.badge.shield.half.filled", isReady: model.isDeviceConnectionReady
                 )
                 if model.connectionMode == .external {
-                    Text("connection.external.instructions")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Text("connection.external.verification_note")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    ExternalVPNGuide()
                 } else {
                     guideText("guide.readiness.vpn.note")
                         .font(.footnote)

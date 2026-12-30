@@ -77,7 +77,7 @@ Complete the Built-in StikJIT subsections only if the app will embed the framewo
 
 ## This branch's offline device binding
 
-The JIT Launcher 2.0.9 framework requires a signed `wowdevice.plist` in the invoking
+Since 2.0.9, the JIT Launcher framework requires a signed `wowdevice.plist` in the invoking
 process's main bundle for protected device operations. This branch's product is
 fixed to `jit-launcher`; it is not a configurable authorization SDK. The unsigned
 source IPA intentionally omits the credential. Package signing must add the
@@ -247,7 +247,9 @@ A successful DDI mount persists until the device reboots, so it normally needs t
 
 StikJIT's preparation and enablement APIs are synchronous and blocking. Run them on one dedicated serial background queue in the helper. Do not split their ordered work into concurrent operations or convert it to `Task`/`async` calls.
 
-Pass `configuration:` when the integration needs to override the tunnel endpoint or five-second connection timeout. The default endpoint is `10.7.0.1:49152`.
+Pass `configuration:` to override the tunnel endpoint or the initial five-second TCP probe timeout. With the default `10.7.0.1:49152` configuration the framework uses the local device's advertised Remote Pairing port when available, falling back to 49152. Set `NSBonjourServices` to include `_remotepairing._tcp` in the host app. Nondefault addresses and ports skip discovery. Call `StikJIT.invalidateConnectionCache()` on route changes.
+
+The initial probe and subsequent handshake have separate retry limits. The probe timeout is not an overall operation deadline. Handle `PreparationStage.connectionDiagnostic` as a log event, keeping the current progress state. Use `StikJIT.withConnectionCancellation(_:operation:)` to propagate a cancellation check into synchronous helpers while waiting to reconnect. The framework never repeats an already issued device command.
 
 ### When settings opens
 
@@ -276,7 +278,12 @@ Preparation checks the paired connection and whether the DDI is mounted. If moun
 
 ### When the user launches a game or workload
 
-Run the host preflight, launch the helper, and call `enableJIT`. Do not require the user to press **Prepare JIT** first; `enableJIT` performs preparation itself.
+For a running host, run the host preflight, launch the helper, and call `enableJIT`.
+It performs its own preparation. If the helper launches a suspended target, use
+`StikJIT.prepareJIT(pairingFile:ddiPaths:)` before launch. Pass the returned PID
+to the result's `enable(targetPID:)` immediately. Discard the preparation result
+on a route or pairing change. Resume a suspended target if attach fails or is
+cancelled. Each new connection independently checks the device credential.
 
 ```swift
 private let selectedScript: StikJIT.Script = .universal
@@ -442,8 +449,8 @@ Tell users all of the following before their first Built-in StikJIT attempt:
 2. The app must be installed with `get-task-allow`; otherwise it must be reinstalled using a compatible signing method.
 3. Developer Mode must be enabled.
 4. A pairing file obtained through AFC/Finder, `idevice_pair`, or another pairing method must be imported or placed at `StikJIT/pairingFile.plist` in the app's Documents folder.
-5. LocalDevVPN must be connected.
-6. Use a nearby Wi-Fi network when available. Without Wi-Fi, enable cellular data, connect LocalDevVPN, and then enable Airplane Mode before returning to the app.
+5. Connect the built-in VPN or an external loopback VPN at `10.7.0.1`. The launcher supports Clash Mi with [loopback.yaml](https://github.com/StikDebug/StikDebug/blob/3.4.0/loopback.yaml) and existing LocalDevVPN installations.
+6. Keep Wi-Fi connected during device preparation and JIT activation in the launcher.
 7. If preparation repeatedly fails, reboot the device and try again. Use **Restore bundled developer image** when the local cache needs to be rebuilt from the installed package.
 
 Always surface the actual unreachable, bundled-resource, copy/verification, mount, pairing, and script errors. Do not reduce every failure to “DDI unmounted.”

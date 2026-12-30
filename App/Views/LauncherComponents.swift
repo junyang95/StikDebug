@@ -51,6 +51,44 @@ struct DeviceConnectionModePicker: View {
     }
 }
 
+/// These links are opened only on request. The launcher never selects an
+/// external profile or starts another app's VPN. Pin the reviewed 3.4.0 file.
+struct ExternalVPNGuide: View {
+    @Environment(\.openURL) private var openURL
+    @State private var showManualImport = false
+    private static let profile = "https://raw.githubusercontent.com/StikDebug/StikDebug/a70698fb4d720c8dfcbe98b444e28ebfb8fe2b36/loopback.yaml"
+    private static let importURL: URL = {
+        var components = URLComponents(string: "clashmi://install-config")!
+        components.queryItems = [
+            URLQueryItem(name: "url", value: profile),
+            URLQueryItem(name: "name", value: "loopback.yaml")
+        ]
+        return components.url!
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("connection.external.instructions")
+            Link("connection.external.download", destination: URL(string: "https://apps.apple.com/app/clash-mi/id6744321968")!)
+            Button("connection.external.import") {
+                openURL(Self.importURL) { accepted in
+                    showManualImport = !accepted
+                }
+            }
+            .buttonStyle(.borderless)
+            if showManualImport {
+                Text("connection.external.manual_import")
+                Text(verbatim: Self.profile)
+                    .textSelection(.enabled)
+            }
+            Text("connection.external.configuration")
+            Text("connection.external.verification_note")
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+}
+
 extension NEVPNStatus {
     var localizationKey: String {
         switch self {

@@ -6,12 +6,14 @@ enum IdeviceFFI {
     static func consume(_ pointer: UnsafeMutablePointer<IdeviceFfiError>?,
                         fallback: String) -> StikJITError {
         guard let pointer else { return .device(code: -1, subCode: 0, message: fallback) }
-        let error = StikJITError.device(
+        // A Socket(Os ...) detail alone cannot identify which service failed.
+        defer { idevice_error_free(pointer) }
+        let detail = pointer.pointee.message.flatMap { String(validatingCString: $0) } ?? ""
+        let message = detail.isEmpty || detail == fallback ? fallback : "\(fallback) — \(detail)"
+        return .device(
             code: pointer.pointee.code,
             subCode: pointer.pointee.sub_code,
-            message: pointer.pointee.message.map { String(cString: $0) } ?? fallback)
-        idevice_error_free(pointer)
-        return error
+            message: message)
     }
 
     static func check(_ fallback: String,

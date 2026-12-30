@@ -72,6 +72,38 @@ enum DeviceConnectionPolicyTests {
         check(DeviceConnectionPolicy.isReady(mode: .builtIn, builtInConnected: true, external: validation),
               "External validation lifecycle does not change built-in readiness")
 
+        func resume(_ mode: DeviceConnectionMode, prepared: Bool = false, idle: Bool = true) -> ForegroundConnectionCheck? {
+            ForegroundConnectionCheck(mode: mode, prepared: prepared, external: validation, idle: idle)
+        }
+        check(resume(.builtIn) == nil, "An owned VPN by itself cannot trigger a device query")
+        check(resume(.external) == nil, "An unverified external route does not initiate background recovery")
+        let prior = validation.beginChecking()
+        check(resume(.external) == nil, "An interrupted external check cannot schedule a new one")
+        check(validation.recordPairedDeviceResponse(for: prior), "Establish a verified external connection")
+        check(resume(.builtIn) == nil, "A previous external result cannot request an owned VPN query")
+        check(resume(.external)?.verifyMount == false, "Connection-only sessions never claim DDI readiness")
+        check(resume(.external, idle: false) == nil, "A verified but busy connection cannot request another check")
+        for mode in DeviceConnectionMode.allCases {
+            check(resume(mode, prepared: true, idle: false) == nil, "A foreground check cannot replace in-flight work")
+            var first = resume(mode, prepared: true)!
+            let ticket = first.id
+            check(first.verifyMount, "Previously prepared sessions require a new read-only mount check")
+            check(!first.acceptsResponse(for: ticket), "No native completion before admission")
+            check(!first.beginIfReady(wifiAvailable: true), "Fresh Wi-Fi alone must wait for route refresh")
+            check(!first.beginIfReady(refreshedRoute: UUID(), wifiAvailable: true), "Ignore a stale route callback")
+            check(first.beginIfReady(refreshedRoute: ticket, wifiAvailable: true), "Wi-Fi then route admits one check")
+            check(!first.beginIfReady(wifiAvailable: true), "Repeated availability must not loop")
+            check(!first.beginIfReady(refreshedRoute: ticket, wifiAvailable: true), "A second active event cannot start a second check")
+            check(first.acceptsResponse(for: ticket), "A live check can publish its result")
+            var next = resume(mode, prepared: true)!
+            let nextTicket = next.id
+            check(!next.beginIfReady(refreshedRoute: nextTicket, wifiAvailable: false), "Fresh route must wait for Wi-Fi")
+            check(!next.acceptsResponse(for: ticket), "Background or path change discards the prior response")
+            check(next.beginIfReady(wifiAvailable: true), "Route then Wi-Fi admits one check")
+            check(!next.acceptsResponse(for: ticket), "A previous check cannot complete a new verification")
+            check(next.acceptsResponse(for: nextTicket), "A newly verified path can finish normally")
+        }
+
         print("\(count) device connection policy tests passed. Native pairing and third-party VPN ownership are not simulated.")
     }
 }

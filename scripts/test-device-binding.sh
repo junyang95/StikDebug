@@ -13,6 +13,10 @@ xcrun swiftc -parse-as-library -module-cache-path "$test_directory/ModuleCache" 
   "$repo_root/Sources/OfflineDeviceBinding.swift" \
   "$repo_root/Sources/IdeviceFFI.swift" \
   "$repo_root/Sources/DeviceIdentity.swift" \
+  "$repo_root/Sources/RemotePairingPortResolver.swift" \
+  "$repo_root/Sources/LoopbackProbe.swift" \
+  "$repo_root/Sources/EndpointProbe.swift" \
+  "$repo_root/Sources/ConnectionRecovery.swift" \
   "$repo_root/Sources/DeviceTunnelFactory.swift" \
   "$repo_root/Sources/DeviceRecovery.swift" \
   "$repo_root/Tests/DeviceTunnelBindingTests.swift" \

@@ -21,6 +21,34 @@ enum DeviceConnectionPolicy {
     }
 }
 
+/// A background return or route change may request one read-only check. A VPN
+/// status alone is never evidence that a device has previously been verified.
+struct ForegroundConnectionCheck {
+    private enum Phase { case awaitingRefresh, awaitingWiFi, checking }
+    private var phase = Phase.awaitingRefresh
+    let id = UUID()
+    let verifyMount: Bool
+
+    init?(mode: DeviceConnectionMode, prepared: Bool, external: ExternalConnectionValidation, idle: Bool) {
+        guard idle, prepared || (mode == .external && external.phase == .verified) else { return nil }
+        verifyMount = prepared
+    }
+
+    /// The refreshed route and new Wi-Fi monitor can finish in either order.
+    /// Ignore callbacks from a previous refresh and never start a second check.
+    mutating func beginIfReady(refreshedRoute: UUID? = nil, wifiAvailable: Bool) -> Bool {
+        if let refreshedRoute {
+            guard refreshedRoute == id, phase == .awaitingRefresh else { return false }
+            phase = .awaitingWiFi
+        }
+        guard phase == .awaitingWiFi, wifiAvailable else { return false }
+        phase = .checking
+        return true
+    }
+
+    func acceptsResponse(for ticket: UUID) -> Bool { phase == .checking && ticket == id }
+}
+
 /// A ticket binds one actual paired-device check to the current connection.
 /// Network, foreground, pairing, and mode changes discard it, so a late native
 /// response cannot restore trust in a path that has already been invalidated.

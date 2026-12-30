@@ -4,7 +4,17 @@
 static int counts[16], tunnel_mode, identity_mode;
 static uintptr_t adapter_id, handshake_id;
 static char actual_udid[128] = "00008110-000A010203040506";
-void binding_test_reset(void) { memset(counts, 0, sizeof(counts)); tunnel_mode = identity_mode = 0; }
+static char socket_message[256];
+static int failed_handshakes;
+void binding_test_reset(void) {
+    memset(counts, 0, sizeof(counts));
+    tunnel_mode = identity_mode = failed_handshakes = 0;
+    socket_message[0] = '\0';
+}
+void binding_test_socket_errors(const char *message, int attempts) {
+    snprintf(socket_message, sizeof(socket_message), "%s", message);
+    failed_handshakes = attempts;
+}
 int binding_test_count(int event) { return counts[event]; }
 void binding_test_tunnel_mode(int mode) { tunnel_mode = mode; }
 void binding_test_identity_mode(int mode) { identity_mode = mode; }
@@ -14,8 +24,18 @@ uintptr_t binding_test_handshake(void) { return handshake_id; }
 static IdeviceFfiError *failure(void) {
     IdeviceFfiError *error = calloc(1, sizeof(*error)); error->code = 23; error->message = "test transport failure"; return error;
 }
-void idevice_error_free(IdeviceFfiError *error) { free(error); }
-IdeviceFfiError *rp_pairing_file_read(const char *path, RpPairingFileHandle **out) { *out = (void *)1; return NULL; }
+static IdeviceFfiError *socket_failure(void) {
+    IdeviceFfiError *error = calloc(1, sizeof(*error));
+    error->code = 1;
+    error->message = socket_message;
+    return error;
+}
+void idevice_error_free(IdeviceFfiError *error) { counts[15]++; free(error); }
+IdeviceFfiError *rp_pairing_file_read(const char *path, RpPairingFileHandle **out) {
+    *out = (void *)1;
+    if (tunnel_mode == 4) return socket_failure();
+    return NULL;
+}
 void rp_pairing_file_free(RpPairingFileHandle *handle) { counts[11]++; }
 IdeviceFfiError *tunnel_create_rppairing(const idevice_sockaddr *addr, idevice_socklen_t len,
     const char *host, RpPairingFileHandle *pairing, const char *(*pin)(void *), void *context,
@@ -26,6 +46,8 @@ IdeviceFfiError *tunnel_create_rppairing(const idevice_sockaddr *addr, idevice_s
     *adapter = (void *)adapter_id;
     if (tunnel_mode == 2) return failure();
     if (tunnel_mode != 3) *handshake = (void *)handshake_id;
+    // Exercise cleanup even if the transport populated both outputs before failing.
+    if (counts[0] <= failed_handshakes) return socket_failure();
     return NULL;
 }
 void adapter_free(AdapterHandle *handle) { counts[1]++; }
@@ -34,6 +56,7 @@ IdeviceFfiError *lockdownd_connect_rsd(AdapterHandle *adapter, RsdHandshakeHandl
     counts[3]++;
     if ((uintptr_t)adapter == adapter_id && (uintptr_t)handshake == handshake_id) counts[12]++;
     if (identity_mode == 1) return failure();
+    if (identity_mode == 6) return socket_failure();
     if (identity_mode != 2) *client = (void *)3;
     return NULL;
 }

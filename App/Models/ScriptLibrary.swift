@@ -223,7 +223,10 @@ final class ScriptLibrary: ObservableObject {
 
     private static func automaticName(for appName: String) -> String? {
         switch appName {
-        case "Amethyst", "MeloNX", "XeniOS", "MeloCafé", "Manic EMU", "DukeX", "TachyonU", "touchHLE", "HyperHLE", "Applesauce", "RPCS3", "AetherPS4": return "universal.js"
+        case "Amethyst", "Andarium", "MeloNX", "XeniOS", "MeloCafe", "MeloCafé", "Manic EMU",
+             "DukeX", "TachyonU", "touchHLE", "HyperHLE", "Applesauce", "RPCS3", "AetherPS4",
+             "Husk", "Utsuro", "Henge", "Swipterm":
+            return "universal.js"
         case "Geode": return "Geode.js"
         case "UTM", "DolphiniOS", "Flycast", "ARMSX2 iOS": return "legacy.js"
         case "maciOS": return "maciOS.js"

@@ -1,6 +1,6 @@
 import Foundation
 
-private enum ProbeError: Error, Equatable { case launch, enable, resume }
+private enum ProbeError: Error, Equatable { case prepare, launch, enable, resume }
 
 /// Only test instrumentation is shared between queues; keep it synchronized so
 /// the cancellation scenarios exercise production synchronization without races.
@@ -88,14 +88,14 @@ enum LauncherOperationTests {
         let launchProbe = Probe()
         DispatchQueue.global().async {
             do {
-                _ = try LauncherApplicationLaunch.run(enableJIT: true, launch: { suspended in
+                _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ in }, launch: { suspended in
                     launchProbe.append(suspended ? "launch suspended" : "launch running")
                     launched.signal()
                     guard returnFromLaunch.wait(timeout: .now() + 5) == .success else {
                         preconditionFailure("Blocking launch test was not released")
                     }
                     return 42
-                }, checkCancelled: { try launchToken.check() }, enable: { pid in
+                }, checkCancelled: { try launchToken.check() }, enable: { pid, _, _ in
                     launchProbe.append("enable \(pid)")
                 }, resume: { pid in
                     launchProbe.append("resume \(pid)")
@@ -113,9 +113,9 @@ enum LauncherOperationTests {
 
         var events: [String] = []
         do {
-            _ = try LauncherApplicationLaunch.run(enableJIT: true, launch: { _ in
+            _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ in }, launch: { _ in
                 events.append("launch"); return 43
-            }, checkCancelled: {}, enable: { _ in
+            }, checkCancelled: {}, enable: { _, _, _ in
                 events.append("enable"); throw ProbeError.enable
             }, resume: { _ in
                 events.append("resume"); throw ProbeError.resume
@@ -126,13 +126,15 @@ enum LauncherOperationTests {
         }
         check(events == ["launch", "enable", "resume"], "Enable failure attempts recovery exactly once")
 
-        var cancellationChecks = 0
+        var didLaunch = false
         events = []
         cancelled({
-            _ = try LauncherApplicationLaunch.run(enableJIT: true, launch: { _ in 44 }, checkCancelled: {
-                cancellationChecks += 1
-                if cancellationChecks == 2 { throw CancellationError() }
-            }, enable: { _ in events.append("enable") }, resume: { _ in
+            _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ in }, launch: { _ in
+                didLaunch = true
+                return 44
+            }, checkCancelled: {
+                if didLaunch { throw CancellationError() }
+            }, enable: { _, _, _ in events.append("enable") }, resume: { _ in
                 events.append("resume"); throw ProbeError.resume
             })
         }, "Failed recovery preserves the original cancellation")
@@ -140,9 +142,9 @@ enum LauncherOperationTests {
 
         events = []
         do {
-            _ = try LauncherApplicationLaunch.run(enableJIT: true, launch: { _ in
+            _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ in }, launch: { _ in
                 throw ProbeError.launch
-            }, checkCancelled: {}, enable: { _ in events.append("enable") }, resume: { _ in events.append("resume") })
+            }, checkCancelled: {}, enable: { _, _, _ in events.append("enable") }, resume: { _ in events.append("resume") })
             preconditionFailure("Launch failure should propagate")
         } catch {
             check(error as? ProbeError == .launch && events.isEmpty,
@@ -153,23 +155,78 @@ enum LauncherOperationTests {
         cancelledBeforeLaunch.cancel()
         events = []
         cancelled({
-            _ = try LauncherApplicationLaunch.run(enableJIT: true, launch: { _ in
+            _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ in }, launch: { _ in
                 events.append("launch"); return 45
-            }, checkCancelled: { try cancelledBeforeLaunch.check() }, enable: { _ in
+            }, checkCancelled: { try cancelledBeforeLaunch.check() }, enable: { _, _, _ in
                 events.append("enable")
             }, resume: { _ in events.append("resume") })
         }, "Cancellation before launch propagates")
         check(events.isEmpty, "Cancelled queued work never launches or resumes anything")
 
         events = []
-        let jitPID = try LauncherApplicationLaunch.run(enableJIT: true, launch: { suspended in
-            events.append(suspended ? "launch suspended" : "launch running"); return 46
-        }, checkCancelled: {}, enable: { pid in events.append("enable \(pid)") }, resume: { _ in events.append("resume") })
-        check(jitPID == 46 && events == ["launch suspended", "enable 46"], "Successful JIT preserves normal completion")
+        let changedRoute = LauncherOperationToken()
+        cancelled({
+            _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ in
+                events.append("prepare")
+                changedRoute.cancel()
+            }, launch: { _ in events.append("launch"); return 48 }, checkCancelled: changedRoute.check,
+               enable: { _, _, _ in events.append("enable") }, resume: { _ in events.append("resume") })
+        }, "Late preparation for a previous configuration must be discarded")
+        check(events == ["prepare"], "Route changes during preparation cancel before suspending the app")
+
         events = []
-        let plainPID = try LauncherApplicationLaunch.run(enableJIT: false, launch: { suspended in
+        do {
+            _ = try LauncherApplicationLaunch.run(script: "test", prepare: { _ -> Void in
+                events.append("prepare")
+                throw ProbeError.prepare
+            }, launch: { _ in events.append("launch"); return 49 }, checkCancelled: {},
+               enable: { _, _, _ in events.append("enable") }, resume: { _ in events.append("resume") })
+            preconditionFailure("Readiness failure should propagate")
+        } catch LauncherApplicationLaunch.ReadinessError.failed(let original) {
+            check(original as? ProbeError == .prepare && events == ["prepare"],
+                  "A preparation failure preserves the cause and never suspends the app")
+        }
+
+        let start = ContinuousClock.now
+        var time = start
+        for cooperative in [true, false] {
+            time = start
+            events = []
+            do {
+                _ = try LauncherApplicationLaunch.run(script: "test", prepare: { check in
+                    events.append("prepare")
+                    time = start.advanced(by: .seconds(20))
+                    if cooperative { try check() }
+                    events.append("returned")
+                }, launch: { _ in events.append("launch"); return 50 }, checkCancelled: {},
+                   enable: { _, _, _ in events.append("enable") }, resume: { _ in events.append("resume") },
+                   now: { time })
+                preconditionFailure("Expired readiness must not issue a launch")
+            } catch LauncherApplicationLaunch.ReadinessError.timedOut {
+                check(events == (cooperative ? ["prepare"] : ["prepare", "returned"]),
+                      "Deadline stops retries and rejects late native results")
+            }
+        }
+
+        time = start
+        events = []
+        let jitPID = try LauncherApplicationLaunch.run(script: "test", prepare: { check in
+            events.append("prepare")
+            time = start.advanced(by: .seconds(19))
+            try check()
+            return "ready"
+        }, launch: { suspended in
+            time = start.advanced(by: .seconds(25))
+            events.append(suspended ? "launch suspended" : "launch running"); return 46
+        }, checkCancelled: {}, enable: { pid, script, ready in
+            events.append("enable \(pid) \(script) \(ready)")
+        }, resume: { _ in events.append("resume") }, now: { time })
+        check(jitPID == 46 && events == ["prepare", "launch suspended", "enable 46 test ready"],
+              "JIT uses the live readiness result once and its deadline does not cancel attach after launch")
+        events = []
+        let plainPID = try LauncherApplicationLaunch.run(script: nil as String?, prepare: { _ in events.append("prepare") }, launch: { suspended in
             events.append(suspended ? "launch suspended" : "launch running"); return 47
-        }, checkCancelled: {}, enable: { _ in events.append("enable") }, resume: { _ in events.append("resume") })
+        }, checkCancelled: {}, enable: { _, _, _ in events.append("enable") }, resume: { _ in events.append("resume") })
         check(plainPID == 47 && events == ["launch running"], "Ordinary launch never suspends or enables JIT")
 
         print("\(count) launcher operation tests passed")

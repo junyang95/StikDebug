@@ -47,6 +47,9 @@ public enum StikJIT {
 
         case checkingReachability
 
+        /// A connection checkpoint. Contains no pairing material or device identifiers.
+        case connectionDiagnostic(String)
+
         case checkingDDI
 
         case installingDDI(fraction: Double, status: String)
@@ -116,27 +119,48 @@ public enum StikJIT {
                                  preparationProgress: @escaping (PreparationStage) -> Void = { _ in },
                                  progress: @escaping (String) -> Void = { _ in },
                                  cancellationCheck: @escaping () throws -> Void = {}) throws {
+        let prepared = try prepareJIT(pairingFile: pairingFile, ddiPaths: ddiPaths, configuration: configuration,
+                                      progress: preparationProgress, cancellationCheck: cancellationCheck)
+        try prepared.enable(targetPID: targetPID, script: script, forceScript: forceScript,
+                            progress: progress, cancellationCheck: cancellationCheck)
+    }
+
+    /// Prepare before suspending an app. Use the result immediately on the
+    /// same operation and discard it if the connection or pairing file changes.
+    public static func prepareJIT(pairingFile: URL,
+                                  ddiPaths: DDIPaths,
+                                  configuration: Configuration = .default,
+                                  progress: @escaping (PreparationStage) -> Void = { _ in },
+                                  cancellationCheck: @escaping () throws -> Void = {}) throws -> PreparedJIT {
         let readiness = prepareDevice(pairingFile: pairingFile,
                                       paths: ddiPaths,
                                       configuration: configuration,
-                                      progress: preparationProgress,
+                                      progress: progress,
                                       cancellationCheck: cancellationCheck)
         try cancellationCheck()
-        let securityState: DeviceSecurityState
         switch readiness {
-        case .ready(let readySecurityState):
-            securityState = readySecurityState
+        case .ready(let state):
+            return PreparedJIT(pairingFile: pairingFile, configuration: configuration, securityState: state)
         case .unreachable(let reason), .preparationFailed(let reason):
             throw StikJITError.deviceNotReady(reason)
         }
+    }
 
-        let session = JITSession(pairingFilePath: pairingFile.path, configuration: configuration)
-        try session.enableJIT(targetPID: targetPID,
-                              script: script,
-                              forceScript: forceScript,
-                              txmPresence: TXMPresence(isPresent: securityState.isTXMPresent),
-                              progress: progress,
-                              cancellationCheck: cancellationCheck)
+    /// Carries the preparation result only. Each attach opens a fresh tunnel
+    /// and independently verifies the signed binding and connected device.
+    public struct PreparedJIT {
+        fileprivate let pairingFile: URL
+        fileprivate let configuration: Configuration
+        fileprivate let securityState: DeviceSecurityState
+
+        public func enable(targetPID: Int32, script: Script = .universal, forceScript: Bool = false,
+                           progress: @escaping (String) -> Void = { _ in },
+                           cancellationCheck: @escaping () throws -> Void = {}) throws {
+            let session = JITSession(pairingFilePath: pairingFile.path, configuration: configuration)
+            try session.enableJIT(targetPID: targetPID, script: script, forceScript: forceScript,
+                                  txmPresence: TXMPresence(isPresent: securityState.isTXMPresent),
+                                  progress: progress, cancellationCheck: cancellationCheck)
+        }
     }
 
     public static var isTXMPresent: Bool? {
@@ -161,35 +185,34 @@ public enum StikJIT {
                                      configuration: Configuration = .default,
                                      progress: @escaping (PreparationStage) -> Void = { _ in },
                                      cancellationCheck: @escaping () throws -> Void = {}) -> JITReadiness {
-        do { try cancellationCheck() }
-        catch { return .preparationFailed(reason: error.localizedDescription) }
-        progress(.checkingReachability)
-        if let reason = EndpointProbe.failureReason(address: configuration.deviceAddress,
-                                                    port: configuration.rsdPort,
-                                                    timeout: configuration.connectionTimeout) {
-            return .unreachable(reason: reason)
-        }
-
         do {
             try cancellationCheck()
+            progress(.checkingReachability)
+            let log: (String) -> Void = { progress(.connectionDiagnostic($0)) }
+            if let reason = try EndpointProbe.failureReason(address: configuration.deviceAddress,
+                                                            port: configuration.rsdPort,
+                                                            timeout: configuration.connectionTimeout,
+                                                            cancellationCheck: cancellationCheck, report: log) {
+                try cancellationCheck()
+                return .unreachable(reason: reason)
+            }
+            try cancellationCheck()
             progress(.checkingDDI)
-            let session = DDISession(pairingFilePath: pairingFile.path, configuration: configuration)
+            let session = DDISession(pairingFilePath: pairingFile.path, configuration: configuration,
+                                     cancellationCheck: cancellationCheck, report: log)
             if try !session.isMounted() {
                 try DDIAssetInstaller.install(to: paths, onlyIfNeeded: true,
                                               cancellationCheck: cancellationCheck) { fraction, status in
                     progress(.installingDDI(fraction: fraction, status: status))
                 }
                 try cancellationCheck()
-                try session.mountDDI(paths: paths) { fraction in
+                progress(.mountingDDI(fraction: 0))
+                try session.mountDDI(paths: paths, verify: { progress(.verifyingDDI) }) { fraction in
                     progress(.mountingDDI(fraction: fraction))
-                }
-                try cancellationCheck()
-                progress(.verifyingDDI)
-                guard try session.isMounted() else {
-                    throw StikJITError.ddiNotMounted
                 }
             }
 
+            try cancellationCheck()
             let securityState = DeviceSecurityState(isTXMPresent: isTXMPresent)
             progress(.ready)
             return .ready(securityState)
@@ -214,7 +237,17 @@ public enum StikJIT {
 
     public static func isDDIMounted(pairingFile: URL,
                                     configuration: Configuration = .default) throws -> Bool {
-        try DDISession(pairingFilePath: pairingFile.path, configuration: configuration).isMounted()
+        try isDDIMounted(pairingFile: pairingFile, configuration: configuration, cancellationCheck: {})
+    }
+
+    /// Check readiness without downloading, installing or mounting anything.
+    public static func isDDIMounted(pairingFile: URL,
+                                    configuration: Configuration = .default,
+                                    cancellationCheck: @escaping () throws -> Void) throws -> Bool {
+        let mounted = try DDISession(pairingFilePath: pairingFile.path, configuration: configuration,
+                                     cancellationCheck: cancellationCheck).isMounted()
+        try cancellationCheck()
+        return mounted
     }
 
     @available(iOS 17.4, *)

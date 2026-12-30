@@ -1,7 +1,5 @@
 # StikDebug integration provenance
 
-Current integrated launcher release: **2.0.8 (19)**.
-
 Upstream project: <https://github.com/StikDebug/StikDebug>
 
 Pinned commit: **`4bdfc92aa7cebd7a534f1e1ef56415f5727402de`** (3.1.13).
@@ -29,6 +27,24 @@ priority, followed by that mapping, then the selected default. Bundled scripts
 remain read-only; custom scripts are stored separately.
 
 ## Adapted behavior
+
+Connection diagnosis and recovery additionally follow StikDebug 3.4.0
+([f83299c](https://github.com/StikDebug/StikDebug/commit/f83299ce63c6e388464dd81341b5808f29529544)
+and [b4688c2](https://github.com/StikDebug/StikDebug/commit/b4688c26efeb92e63753d641e7d146b7dfb1fa65)).
+The relevant upstream files are `Services/ConnectionDiagnostics.swift`,
+`Services/TunnelManager.swift` and `Device/JITEnableContext.swift`. The launcher
+limits Bonjour discovery to local registrations, keeps the existing VPN modes
+and verifies each new protected connection independently. The bundled idevice
+library and scripts retain the 3.1.13 pin above.
+
+Launcher 2.0.10 adapts the [StikJIT 2.0.1 DDI query fallback](https://github.com/StikDebug/StikJIT/blob/2.0.1/Sources/DDISession.swift)
+and selected [StikDebug 3.4.0](https://github.com/StikDebug/StikDebug/tree/a70698fb4d720c8dfcbe98b444e28ebfb8fe2b36/StikDebug)
+behavior from `Device/IdeviceFFIBridge.swift`, `Device/mountDDI.swift`,
+`Device/JITEnableContext.swift`, `Services/JITExecution.swift`,
+`Services/ConnectionDiagnostics.swift` and `Support/AutoScriptAssignments.swift`.
+The external VPN guide links to that revision's `loopback.yaml`. Readiness
+checks run on the launcher's serial worker, and the loopback test is diagnostic
+only. An interrupted mount may trigger one authenticated read-only check.
 
 Cryptex DDI mounting was already present in launcher 2.0.2. Its relevant FFI and
 mounting core match the pinned StikDebug 3.1.13 implementation; 2.0.3 is not the
@@ -95,7 +111,9 @@ signed-license implementation. That commercial authorization flow was removed in
 access cache. It is no longer part of this integration.
 
 The launcher retains `StikJIT.checkDeviceConnection`, which checks the selected
-endpoint and performs a paired device-service handshake without reading a UDID.
+endpoint and performs a paired device-service handshake. Since 2.0.9 each
+protected tunnel compares the connected device's lockdown UDID locally with
+the signed offline credential. The identifier is never sent to a website.
 Connection generation and cancellation checks protect queued device operations.
 Setup requires pairing, Developer Mode, Wi-Fi and a working local tunnel. JIT
 preparation also uses the bundled developer image when a mounted DDI is needed.

@@ -48,7 +48,9 @@ struct ApplicationLibraryView: View {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
                     DeviceConnectionStatusLabel(model: model)
-                    if !isAvailable {
+                    if model.isRecheckingConnection {
+                        ProgressView().controlSize(.small)
+                    } else if !isAvailable {
                         Text("apps.setup_body", tableName: "Library")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
