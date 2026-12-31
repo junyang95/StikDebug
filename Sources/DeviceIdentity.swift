@@ -4,21 +4,28 @@ import Foundation
 /// Reads only the actual connection target's lockdown UniqueDeviceID. Pairing
 /// record contents and the launcher's own local identifiers are not identity proof.
 enum DeviceIdentityReader {
-    static func udid(over tunnel: DeviceTunnel) throws -> String {
+    static func udid(over tunnel: DeviceTunnel, report: (String) -> Void = { _ in }) throws -> String {
         var client: OpaquePointer?
         defer { if let client { lockdownd_client_free(client) } }
+        var stage = "lockdown.connect"
         do {
+            report("[Binding] \(stage)")
             try IdeviceFFI.check("Failed to connect to device identity service") {
                 lockdownd_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
             }
             guard let client else { throw StikJITError.offlineDeviceBinding(.identityUnavailable) }
             var node: plist_t?
             defer { if let node { plist_free(node) } }
+            stage = "lockdown.read"
+            report("[Binding] \(stage)")
             try IdeviceFFI.check("Failed to read UniqueDeviceID from the connected device") {
                 "UniqueDeviceID".withCString { lockdownd_get_value(client, $0, nil, &node) }
             }
             return try udid(from: node)
         } catch let error as StikJITError {
+            if case .device(let code, let subCode, let detail) = error {
+                report("[Binding] \(stage) failed \(code)/\(subCode) \(ConnectionRecovery.Problem(detail: detail).diagnostic)")
+            }
             if case .offlineDeviceBinding = error { throw error }
             throw StikJITError.offlineDeviceBinding(.identityUnavailable)
         }

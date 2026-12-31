@@ -244,8 +244,17 @@ public enum StikJIT {
     public static func isDDIMounted(pairingFile: URL,
                                     configuration: Configuration = .default,
                                     cancellationCheck: @escaping () throws -> Void) throws -> Bool {
+        try isDDIMounted(pairingFile: pairingFile, configuration: configuration,
+                         report: { _ in }, cancellationCheck: cancellationCheck)
+    }
+
+    /// Recheck the mount through a fresh paired tunnel, forwarding its diagnostics.
+    public static func isDDIMounted(pairingFile: URL,
+                                    configuration: Configuration = .default,
+                                    report: @escaping (String) -> Void,
+                                    cancellationCheck: @escaping () throws -> Void = {}) throws -> Bool {
         let mounted = try DDISession(pairingFilePath: pairingFile.path, configuration: configuration,
-                                     cancellationCheck: cancellationCheck).isMounted()
+                                     cancellationCheck: cancellationCheck, report: report).isMounted()
         try cancellationCheck()
         return mounted
     }

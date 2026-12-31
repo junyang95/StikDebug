@@ -12,6 +12,35 @@ struct DeviceTunnel {
     }
 }
 
+/// One trace per attempt. The Rust callback runs synchronously on the caller's
+/// worker and is never retained after the FFI call. Accept fixed labels only.
+private final class PairingTrace {
+    private static let stages: Set<String> = [
+        "rp.tcp", "rp.verify", "rp.listener", "tls.tcp", "tls.handshake",
+        "cdtunnel.handshake", "rsd.connect", "rsd.handshake"
+    ]
+    private let start = ProcessInfo.processInfo.systemUptime
+    private let prefix: String
+    private let report: (String) -> Void
+    private(set) var stage = "ffi"
+
+    init(prefix: String, report: @escaping (String) -> Void) {
+        self.prefix = prefix
+        self.report = report
+    }
+
+    func enter(_ name: UnsafePointer<CChar>?) {
+        guard let name, let label = String(validatingCString: name), Self.stages.contains(label) else { return }
+        stage = label
+        emit(label)
+    }
+
+    func emit(_ event: String) {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        report("\(prefix) \(event) +\(elapsed)ms")
+    }
+}
+
 struct DeviceTunnelFactory {
     let pairingFilePath: String
     let configuration: StikJIT.Configuration
@@ -45,7 +74,7 @@ struct DeviceTunnelFactory {
         do {
             let credential = try credential()
             try cancellationCheck()
-            let actualUDID = try DeviceIdentityReader.udid(over: tunnel)
+            let actualUDID = try DeviceIdentityReader.udid(over: tunnel, report: report)
             try cancellationCheck()
             try credential.validate(actualUDID: actualUDID)
         } catch let error as OfflineDeviceBindingError {
@@ -95,12 +124,16 @@ struct DeviceTunnelFactory {
             if local { try cancellationCheck() }
             let pairing = try openPairingFile()
             let stage = "[RPPairing port=\(port) #\(retries + 1)]"
+            let trace = PairingTrace(prefix: stage, report: report)
             do {
                 defer { rp_pairing_file_free(pairing) }
-                return try createTunnel(pairing: pairing, port: port)
+                let tunnel = try createTunnel(pairing: pairing, port: port, trace: trace)
+                trace.emit("rsd.connected")
+                return tunnel
             } catch StikJITError.device(let code, let subCode, let detail) {
                 try cancellationCheck()
                 let problem = ConnectionRecovery.Problem(detail: detail)
+                trace.emit("\(trace.stage) failed \(code)/\(subCode) \(problem.diagnostic)")
                 var delay = local ? problem.retryDelay(after: retries) : nil
                 // A reachable endpoint with repeated device socket I/O failures
                 // gets one final delayed reconnect, never a new retry budget.
@@ -109,7 +142,7 @@ struct DeviceTunnelFactory {
                 }
                 try cancellationCheck()
                 guard let delay else {
-                    let message = [stage, problem.guidance, detail].filter { !$0.isEmpty }.joined(separator: " ")
+                    let message = [stage, "[\(trace.stage)]", problem.guidance, detail].filter { !$0.isEmpty }.joined(separator: " ")
                     throw StikJITError.device(code: code, subCode: subCode, message: message)
                 }
                 retries += 1
@@ -121,7 +154,7 @@ struct DeviceTunnelFactory {
         }
     }
 
-    private func createTunnel(pairing: OpaquePointer, port: UInt16) throws -> DeviceTunnel {
+    private func createTunnel(pairing: OpaquePointer, port: UInt16, trace: PairingTrace) throws -> DeviceTunnel {
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -136,9 +169,16 @@ struct DeviceTunnelFactory {
             "StikJIT".withCString { hostname in
                 withUnsafePointer(to: &address) { pointer in
                     pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        tunnel_create_rppairing(sa, socklen_t(MemoryLayout<sockaddr_in>.stride),
-                                               hostname, pairing, nil, nil,
-                                               &tunnel.adapter, &tunnel.handshake)
+                        withExtendedLifetime(trace) {
+                            tunnel_create_rppairing_with_stages(
+                                sa, socklen_t(MemoryLayout<sockaddr_in>.stride),
+                                hostname, pairing, nil, nil, &tunnel.adapter, &tunnel.handshake,
+                                { name, context in
+                                    guard let context else { return }
+                                    Unmanaged<PairingTrace>.fromOpaque(context).takeUnretainedValue().enter(name)
+                                }, Unmanaged.passUnretained(trace).toOpaque()
+                            )
+                        }
                     }
                 }
             }

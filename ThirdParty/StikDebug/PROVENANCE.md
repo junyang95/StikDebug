@@ -34,8 +34,9 @@ and [b4688c2](https://github.com/StikDebug/StikDebug/commit/b4688c26efeb92e63753
 The relevant upstream files are `Services/ConnectionDiagnostics.swift`,
 `Services/TunnelManager.swift` and `Device/JITEnableContext.swift`. The launcher
 limits Bonjour discovery to local registrations, keeps the existing VPN modes
-and verifies each new protected connection independently. The bundled idevice
-library and scripts retain the 3.1.13 pin above.
+and verifies each new protected connection independently. The scripts retain
+the 3.1.13 pin above. Launcher 2.0.11 ships a separate
+[idevice 0.1.69 build](../idevice/PROVENANCE.md).
 
 Launcher 2.0.10 adapts the [StikJIT 2.0.1 DDI query fallback](https://github.com/StikDebug/StikJIT/blob/2.0.1/Sources/DDISession.swift)
 and selected [StikDebug 3.4.0](https://github.com/StikDebug/StikDebug/tree/a70698fb4d720c8dfcbe98b444e28ebfb8fe2b36/StikDebug)

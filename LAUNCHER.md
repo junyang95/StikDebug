@@ -12,12 +12,26 @@ The display name is **JIT启动器**, or **JIT啟動器** in Traditional Chinese
 Simplified Chinese, and Traditional Chinese interfaces follow the system or the
 app's language preference in iOS Settings.
 
-## Current release 2.0.10 (21)
+## Current release 2.0.11 (22)
+
+The launcher uses [idevice 0.1.69](ThirdParty/idevice/PROVENANCE.md) with
+jktcp 0.1.8. To investigate an intermittent reset, open Tools → Console →
+JIT history. Each attempt records the resolved port, attempt number and elapsed
+milliseconds since that attempt started. The native checkpoints are
+`rp.tcp`, `rp.verify`, `rp.listener`, `tls.tcp`, `tls.handshake`,
+`cdtunnel.handshake`, `rsd.connect` and `rsd.handshake`. A failure at
+`rp.verify` indicates a failure during the pairing exchange.
+The stage alone cannot establish why the peer closed it. Binding, developer
+image queries and mounts, launch, debugger and heartbeat have separate labels.
+The new checkpoints carry no pairing record, PIN, device ID or key material.
+Logging does not start an extra connection or change the 2.0.10 retry policy.
+
+## Retained from 2.0.10 (21)
 
 The launcher now verifies the connection and mounted developer image before
 suspending a target for JIT. It also checks debugger handles, diagnoses local
-VPN failures and recognizes six more application names. The idevice archive,
-header, module map, bundled DDI files and JavaScript files remain unchanged.
+VPN failures and recognizes six more application names. The bundled DDI
+files and JavaScript files remain unchanged.
 
 Version 2.0.9 binds the package to one device with a signed offline credential.
 Each new paired tunnel verifies that credential and compares its device identifier

@@ -70,14 +70,18 @@ final class JITSession {
         let txmStatus = txmPresence.isPresent.map { $0 ? "present" : "absent" } ?? "unknown"
         progress("Detected TXM: \(txmStatus).")
         let mode = try JITExecutionMode.select(forceScript: forceScript, isTXMPresent: txmPresence.isPresent)
-        let tunnel = try makeTunnel(cancellationCheck: cancellationCheck)
+        progress("[JIT] debug.connect")
+        let tunnel = try DeviceTunnelFactory(pairingFilePath: pairingFilePath, configuration: configuration,
+                                             report: progress).makeTunnel(cancellationCheck: cancellationCheck)
         defer { tunnel.free() }
 
+        progress("[JIT] remote.server")
         let remoteServer = try connectRemoteServer(over: tunnel)
         defer { remote_server_free(remoteServer) }
         try cancellationCheck()
         var debugProxy: OpaquePointer?
         defer { if let debugProxy { debug_proxy_free(debugProxy) } }
+        progress("[JIT] debug.proxy")
         try IdeviceFFI.check("failed to connect debug proxy") {
             debug_proxy_connect_rsd(tunnel.adapter, tunnel.handshake, &debugProxy)
         }

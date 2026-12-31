@@ -18,6 +18,7 @@ struct DeviceTunnelFactory {
     static var openTunnels = 0
     let pairingFilePath: String
     let configuration: StikJIT.Configuration
+    var report: (String) -> Void = { _ in }
     func validatePairingFile() throws {}
     func makeTunnel(cancellationCheck: () throws -> Void = {}) throws -> DeviceTunnel {
         try cancellationCheck()

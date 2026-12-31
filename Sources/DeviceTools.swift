@@ -63,8 +63,14 @@ extension StikJIT {
     /// Suspended launch is intended for an immediate debugger attach. The caller
     /// must resume the returned PID if the following attach fails.
     public static func launchApplication(bundleIdentifier: String, pairingFile: URL, configuration: Configuration = .default, startSuspended: Bool = false) throws -> Int32 {
+        try launchApplication(bundleIdentifier: bundleIdentifier, pairingFile: pairingFile, configuration: configuration,
+                              startSuspended: startSuspended, report: { _ in })
+    }
+
+    public static func launchApplication(bundleIdentifier: String, pairingFile: URL, configuration: Configuration = .default,
+                                         startSuspended: Bool = false, report: @escaping (String) -> Void) throws -> Int32 {
         try DeviceTools.validateIdentifier(bundleIdentifier)
-        return try DeviceTools.withRemoteServer(pairingFile, configuration) { server in
+        return try DeviceTools.withRemoteServer(pairingFile, configuration, report: report) { server in
             try DeviceTools.withClient("process control", connect: { process_control_new(server, $0) }, free: process_control_free) { client in
                 var pid: UInt64 = 0
                 // A route or pairing change during connection setup cancels the
@@ -151,8 +157,12 @@ enum DeviceTools {
         }
     }
 
-    static func withTunnel<T>(_ pairingFile: URL, _ configuration: StikJIT.Configuration, cancellationCheck: () throws -> Void = {}, _ body: (JITSession.Tunnel) throws -> T) throws -> T {
-        let tunnel = try JITSession(pairingFilePath: pairingFile.path, configuration: configuration).makeTunnel(cancellationCheck: cancellationCheck)
+    static func withTunnel<T>(_ pairingFile: URL, _ configuration: StikJIT.Configuration,
+                              cancellationCheck: () throws -> Void = {},
+                              report: @escaping (String) -> Void = { _ in },
+                              _ body: (JITSession.Tunnel) throws -> T) throws -> T {
+        let tunnel = try DeviceTunnelFactory(pairingFilePath: pairingFile.path, configuration: configuration, report: report)
+            .makeTunnel(cancellationCheck: cancellationCheck)
         defer { tunnel.free() }
         return try body(tunnel)
     }
@@ -165,8 +175,9 @@ enum DeviceTools {
         return try body(client)
     }
 
-    static func withRemoteServer<T>(_ pairingFile: URL, _ configuration: StikJIT.Configuration, _ body: (OpaquePointer) throws -> T) throws -> T {
-        try withTunnel(pairingFile, configuration) { tunnel in
+    static func withRemoteServer<T>(_ pairingFile: URL, _ configuration: StikJIT.Configuration,
+                                    report: @escaping (String) -> Void = { _ in }, _ body: (OpaquePointer) throws -> T) throws -> T {
+        try withTunnel(pairingFile, configuration, report: report) { tunnel in
             try withClient("remote server", connect: { remote_server_connect_rsd(tunnel.adapter, tunnel.handshake, $0) }, free: remote_server_free, body)
         }
     }

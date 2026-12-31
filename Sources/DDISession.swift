@@ -31,8 +31,27 @@ final class DDISession {
         self.report = report
     }
 
+    // Only fixed event names and numeric FFI codes belong in diagnostics.
+    // Error descriptions may contain pairing data or local asset paths.
+    private func diagnostic(_ stage: StaticString, _ outcome: StaticString, error: StikJITError? = nil) {
+        var line = "[DDI] \(stage) \(outcome)"
+        if case let .device(code, subCode, detail) = error {
+            line += " \(code)/\(subCode)"
+            if ConnectionRecovery.Problem(detail: detail) == .reset { line += " reset" }
+        }
+        report(line)
+    }
+
+    private func diagnosing<T>(_ stage: StaticString, _ operation: () throws -> T) rethrows -> T {
+        do { return try operation() }
+        catch let error as StikJITError {
+            diagnostic(stage, "failed", error: error)
+            throw error
+        }
+    }
+
     func isMounted() throws -> Bool {
-        let tunnel = try makeTunnel()
+        let tunnel = try diagnosing("query.connect") { try makeTunnel() }
         defer { tunnel.free() }
 
         try cancellationCheck()
@@ -47,11 +66,18 @@ final class DDISession {
             IdeviceFFI.consume($0, fallback: "failed to query installed DDI cryptex")
         }
         try cancellationCheck()
-        if let queryError, queryError.isDDIAccessFailure { throw queryError }
-        if queryError == nil, installed != nil { return true }
+        if let queryError {
+            diagnostic("cryptex.query", "failed", error: queryError)
+            if queryError.isDDIAccessFailure { throw queryError }
+        } else {
+            diagnostic("cryptex.query", installed != nil ? "mounted" : "empty")
+            if installed != nil { return true }
+        }
 
         // Either service can establish the mount state. A successful empty
         // result is meaningful even if the other service was unavailable.
+        report("[DDI] legacy.fallback")
+        try cancellationCheck()
         do {
             return try isLegacyDDIMounted(over: tunnel)
         } catch let error as StikJITError {
@@ -65,10 +91,7 @@ final class DDISession {
     private func isLegacyDDIMounted(over tunnel: Tunnel) throws -> Bool {
         var client: OpaquePointer?
         defer { if let client { image_mounter_free(client) } }
-        try IdeviceFFI.check("failed to connect to image mounter") {
-            image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
-        }
-        guard let client else { throw StikJITError.debugProxyUnavailable }
+        try connectImageMounter(over: tunnel, client: &client, stage: "legacy.connect")
 
         var devices: UnsafeMutablePointer<plist_t?>?
         var deviceCount = 0
@@ -88,21 +111,40 @@ final class DDISession {
         if let error = failure {
             // GetProhibited and ImageNotMounted mean an empty list only for
             // this operation. Never reinterpret errors while opening a service.
-            if case .device(let code, _, _) = error, code == 14 || code == 29 { return false }
+            if case .device(let code, _, _) = error, code == 14 || code == 29 {
+                diagnostic("legacy.query", "empty", error: error)
+                return false
+            }
+            diagnostic("legacy.query", "failed", error: error)
             throw error
         }
+        diagnostic("legacy.query", deviceCount > 0 ? "mounted" : "empty")
         return deviceCount > 0
+    }
+
+    private func connectImageMounter(over tunnel: Tunnel, client: inout OpaquePointer?, stage: StaticString) throws {
+        try diagnosing(stage) {
+            try IdeviceFFI.check("failed to connect to image mounter") {
+                image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
+            }
+            guard client != nil else { throw StikJITError.debugProxyUnavailable }
+        }
     }
 
     // Only an issued mount may have succeeded despite a failure response.
     // Never recheck after an earlier pairing, file or service setup failure.
     private struct MountRequestFailure: Error { let cause: StikJITError }
 
-    private func sendMount(_ fallback: String, _ request: () -> UnsafeMutablePointer<IdeviceFfiError>?) throws {
+    private func sendMount(_ stage: StaticString, _ fallback: String,
+                           _ request: () -> UnsafeMutablePointer<IdeviceFfiError>?) throws {
         try cancellationCheck()
-        guard let pointer = request() else { return }
+        guard let pointer = request() else {
+            diagnostic(stage, "ack")
+            return
+        }
         let error = IdeviceFFI.consume(pointer, fallback: fallback)
         try cancellationCheck()
+        diagnostic(stage, "failed", error: error)
         if error.isDDIAccessFailure { throw error }
         throw MountRequestFailure(cause: error)
     }
@@ -135,10 +177,12 @@ final class DDISession {
             mounted = try isMounted()
         } catch let error as StikJITError {
             try cancellationCheck()
+            diagnostic("verify", "failed", error: error)
             if error.isDDIAccessFailure { throw error }
             throw mountError ?? error
         }
         try cancellationCheck()
+        diagnostic("verify", mounted ? "mounted" : "empty")
         guard mounted else { throw mountError ?? StikJITError.ddiNotMounted }
     }
 
@@ -153,10 +197,10 @@ final class DDISession {
             throw StikJITError.ddiFilesMissing("DDI cryptex assets could not be loaded from \(directoryPath)")
         }
 
-        let tunnel = try makeTunnel()
+        let tunnel = try diagnosing("mount.connect") { try makeTunnel() }
         defer { tunnel.free() }
 
-        try sendMount("failed to install DDI cryptex") {
+        try sendMount("cryptex.mount", "failed to install DDI cryptex") {
             cryptexd_install_ddi(tunnel.adapter, tunnel.handshake, assets, nil)
         }
         progress(1)
@@ -167,24 +211,21 @@ final class DDISession {
         let trustcacheData = try mappedFileData(atPath: paths.trustcachePath, description: "developer disk image trust cache")
         let manifestData = try mappedFileData(atPath: paths.manifestPath, description: "developer disk image manifest")
 
-        let tunnel = try makeTunnel()
+        let tunnel = try diagnosing("mount.connect") { try makeTunnel() }
         defer { tunnel.free() }
 
-        let uniqueChipID = try fetchUniqueChipID(over: tunnel)
+        let uniqueChipID = try diagnosing("mount.lockdown") { try fetchUniqueChipID(over: tunnel) }
 
         var client: OpaquePointer?
         defer { if let client { image_mounter_free(client) } }
         try cancellationCheck()
-        try IdeviceFFI.check("failed to connect to image mounter") {
-            image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
-        }
-        guard let client else { throw StikJITError.debugProxyUnavailable }
+        try connectImageMounter(over: tunnel, client: &client, stage: "personalized.connect")
 
         let progressBox = DDIProgressBox(progress)
         let context = Unmanaged.passUnretained(progressBox).toOpaque()
         defer { withExtendedLifetime(progressBox) {} }
 
-        try sendMount("failed to mount personalized developer disk image") {
+        try sendMount("personalized.mount", "failed to mount personalized developer disk image") {
             imageData.withUnsafeBytes { imageBuffer in
                 trustcacheData.withUnsafeBytes { trustcacheBuffer in
                     manifestData.withUnsafeBytes { manifestBuffer in

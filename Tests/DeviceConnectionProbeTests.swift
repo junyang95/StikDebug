@@ -26,11 +26,14 @@ enum DeviceTools {
     static var cleanedUpTunnels = 0
     static func withTunnel<T>(_ file: URL, _ config: StikJIT.Configuration,
                               cancellationCheck: () throws -> Void = {},
+                              report: @escaping (String) -> Void = { _ in },
                               _ body: (Tunnel) throws -> T) throws -> T {
         attempts += 1
+        report("[RPPairing #1] TLS")
         guard allowsHandshake else { throw TestFailure.tunnelBoundary }
         completedHandshakes += 1
         defer { cleanedUpTunnels += 1 }
+        report("[RPPairing] verified")
         return try body(Tunnel())
     }
 }
@@ -105,6 +108,34 @@ enum DeviceConnectionProbeTests {
             precondition(count == 3)
             precondition(DeviceTools.attempts == 1 && DeviceTools.completedHandshakes == 1)
             precondition(DeviceTools.cleanedUpTunnels == 1)
+        }
+        let tcpLine = "[TCP port=\(live.port)]"
+        try run("Connection diagnostics forward the probe and paired tunnel in order") {
+            DeviceTools.allowsHandshake = true
+            var lines: [String] = []
+            try StikJIT.checkDeviceConnection(pairingFile: file, configuration: liveConfiguration,
+                                             report: { lines.append($0) })
+            precondition(lines == [tcpLine, "[RPPairing #1] TLS", "[RPPairing] verified"])
+            precondition(DeviceTools.attempts == 1 && DeviceTools.cleanedUpTunnels == 1)
+        }
+        try run("A failed handshake preserves the last checkpoint without reporting success") {
+            var lines: [String] = []
+            do {
+                try StikJIT.checkDeviceConnection(pairingFile: file, configuration: liveConfiguration,
+                                                 report: { lines.append($0) })
+                throw TestFailure.unexpected("Failed handshake passed")
+            } catch TestFailure.tunnelBoundary {}
+            precondition(lines == [tcpLine, "[RPPairing #1] TLS"] && DeviceTools.attempts == 1)
+        }
+        try run("Cancelling a reported TCP check prevents tunnel activity and later diagnostics") {
+            var lines: [String] = []
+            do {
+                try StikJIT.checkDeviceConnection(pairingFile: file, configuration: liveConfiguration,
+                                                 report: { lines.append($0) },
+                                                 cancellationCheck: { if !lines.isEmpty { throw CancellationError() } })
+                throw TestFailure.unexpected("Cancelled check completed")
+            } catch is CancellationError {}
+            precondition(lines == [tcpLine] && DeviceTools.attempts == 0)
         }
         try run("An unavailable endpoint fails within its deadline before the paired tunnel") {
             let started = ProcessInfo.processInfo.systemUptime

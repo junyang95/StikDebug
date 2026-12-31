@@ -295,6 +295,9 @@ final class LauncherModel: ObservableObject {
         let token = LauncherOperationToken()
         foregroundCheckToken = token
         let external = connectionMode == .external ? externalConnection.beginChecking() : nil
+        let report = connectionReporter(token) { model in
+            model.foregroundCheck?.acceptsResponse(for: check.id) == true && model.canCheckOnForeground
+        }
         let record = store.fileURL
         Task { [weak self] in
             guard let self else { return }
@@ -303,9 +306,9 @@ final class LauncherModel: ObservableObject {
                 mounted = try await self.onDeviceWorker {
                     try token.check()
                     if check.verifyMount {
-                        return try StikJIT.isDDIMounted(pairingFile: record, cancellationCheck: token.check)
+                        return try StikJIT.isDDIMounted(pairingFile: record, report: report, cancellationCheck: token.check)
                     }
-                    try LauncherEngine.checkDeviceConnection(record: record, cancellationCheck: token.check)
+                    try LauncherEngine.checkDeviceConnection(record: record, report: report, cancellationCheck: token.check)
                     return false
                 }
             } catch {
@@ -548,10 +551,11 @@ final class LauncherModel: ObservableObject {
         guard preflight() else { return }
         let record = store.fileURL
         let mode = connectionMode
-        perform(progress: "progress.checking_connection", failure: "error.connection_failed") { _, checkCancelled in
+        perform(progress: "progress.checking_connection", failure: "error.connection_failed") { report, checkCancelled in
             // External mode is probed before the work closure by perform().
             if mode == .builtIn {
-                try LauncherEngine.checkDeviceConnection(record: record, cancellationCheck: checkCancelled)
+                try LauncherEngine.checkDeviceConnection(record: record, report: { report("log:" + $0, nil) },
+                                                         cancellationCheck: checkCancelled)
             }
             return .connectionChecked
         }
@@ -596,7 +600,7 @@ final class LauncherModel: ObservableObject {
                 },
                 launch: { suspended in
                     report("progress.launching_app", nil)
-                    return try LauncherEngine.launch(app.bundleIdentifier, record: record, suspended: suspended)
+                    return try LauncherEngine.launch(app.bundleIdentifier, record: record, suspended: suspended, report: report)
                 },
                 checkCancelled: checkCancelled,
                 enable: { pid, script, ready in
@@ -705,6 +709,19 @@ final class LauncherModel: ObservableObject {
         if operationLog.count > 500 { operationLog.removeFirst(operationLog.count - 500) }
     }
 
+    // These checks run before normal work starts or outside a user operation.
+    // Revalidate their ticket on delivery so a cancelled check cannot append
+    // a late success message to the next connection's log.
+    private func connectionReporter(_ token: LauncherOperationToken,
+                                    isCurrent: @escaping @MainActor (LauncherModel) -> Bool) -> (String) -> Void {
+        { [weak self] message in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, token.allowsForegroundCompletion, isCurrent(self) else { return }
+                self.appendLog(message)
+            }
+        }
+    }
+
     private func preflight(requirePreparation: Bool = false, requireWiFi: Bool = true) -> Bool {
         guard isForeground, !isBusy, !pairing.isRunning else { return false }
         clearMessages()
@@ -794,8 +811,12 @@ final class LauncherModel: ObservableObject {
                     // A TCP route alone is insufficient: establish the paired tunnel.
                     // Each actual device operation also validates its own signed binding
                     // and connected-device identifier; this status check grants no access.
+                    let report = self.connectionReporter(token) { model in
+                        model.operationID == operation && generation == model.preparationGeneration
+                            && !model.operationExpired && model.externalConnection.isCurrent(externalCheck)
+                    }
                     try await self.onDeviceWorker {
-                        try LauncherEngine.checkDeviceConnection(record: record, cancellationCheck: token.check)
+                        try LauncherEngine.checkDeviceConnection(record: record, report: report, cancellationCheck: token.check)
                     }
                     try token.check()
                     try Task.checkCancellation()
@@ -986,11 +1007,12 @@ private enum LauncherEngine {
         #endif
     }
 
-    static func checkDeviceConnection(record: URL, cancellationCheck: () throws -> Void) throws {
+    static func checkDeviceConnection(record: URL, report: @escaping (String) -> Void,
+                                      cancellationCheck: () throws -> Void) throws {
         #if targetEnvironment(simulator)
         throw LauncherOperationError.deviceRequired
         #else
-        try StikJIT.checkDeviceConnection(pairingFile: record, cancellationCheck: cancellationCheck)
+        try StikJIT.checkDeviceConnection(pairingFile: record, report: report, cancellationCheck: cancellationCheck)
         #endif
     }
 
@@ -1066,11 +1088,12 @@ private enum LauncherEngine {
         #endif
     }
 
-    static func launch(_ bundleID: String, record: URL, suspended: Bool) throws -> Int32 {
+    static func launch(_ bundleID: String, record: URL, suspended: Bool, report: @escaping Report) throws -> Int32 {
         #if targetEnvironment(simulator)
         throw LauncherOperationError.deviceRequired
         #else
-        return try StikJIT.launchApplication(bundleIdentifier: bundleID, pairingFile: record, startSuspended: suspended)
+        return try StikJIT.launchApplication(bundleIdentifier: bundleID, pairingFile: record, startSuspended: suspended,
+                                             report: { report("log:[Launch] " + $0, nil) })
         #endif
     }
 

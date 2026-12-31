@@ -57,7 +57,8 @@ final class DebugHeartbeatSession: @unchecked Sendable {
         var announcedReady = false
         defer { finished.signal() }
         do {
-            let tunnel = try JITSession(pairingFilePath: pairingFilePath, configuration: configuration).makeTunnel()
+            let tunnel = try DeviceTunnelFactory(pairingFilePath: pairingFilePath, configuration: configuration,
+                                                 report: { [progress] in progress("[Heartbeat] " + $0) }).makeTunnel()
             defer { tunnel.free() }
             var client: OpaquePointer?
             defer { if let client { heartbeat_client_free(client) } }

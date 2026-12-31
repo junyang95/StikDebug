@@ -5,10 +5,12 @@ static int counts[16], tunnel_mode, identity_mode;
 static uintptr_t adapter_id, handshake_id;
 static char actual_udid[128] = "00008110-000A010203040506";
 static char socket_message[256];
-static int failed_handshakes;
+static int failed_handshakes, fail_stage;
+void binding_test_fail_stage(int stage) { fail_stage = stage; }
 void binding_test_reset(void) {
     memset(counts, 0, sizeof(counts));
     tunnel_mode = identity_mode = failed_handshakes = 0;
+    fail_stage = 1;
     socket_message[0] = '\0';
 }
 void binding_test_socket_errors(const char *message, int attempts) {
@@ -37,10 +39,19 @@ IdeviceFfiError *rp_pairing_file_read(const char *path, RpPairingFileHandle **ou
     return NULL;
 }
 void rp_pairing_file_free(RpPairingFileHandle *handle) { counts[11]++; }
-IdeviceFfiError *tunnel_create_rppairing(const idevice_sockaddr *addr, idevice_socklen_t len,
+IdeviceFfiError *tunnel_create_rppairing_with_stages(const idevice_sockaddr *addr, idevice_socklen_t len,
     const char *host, RpPairingFileHandle *pairing, const char *(*pin)(void *), void *context,
-    AdapterHandle **adapter, RsdHandshakeHandle **handshake) {
+    AdapterHandle **adapter, RsdHandshakeHandle **handshake,
+    void (*on_stage)(const char *, void *), void *stage_context) {
     counts[0]++;
+    const char *stages[] = {"rp.tcp", "rp.verify", "rp.listener", "tls.tcp", "tls.handshake",
+                            "cdtunnel.handshake", "rsd.connect", "rsd.handshake"};
+    if (on_stage) {
+        int last = counts[0] <= failed_handshakes ? fail_stage : 7;
+        for (int i = 0; i <= last; ++i) on_stage(stages[i], stage_context);
+        on_stage(NULL, stage_context);
+        on_stage("private-value", stage_context);
+    }
     if (tunnel_mode == 1) return failure();
     adapter_id += 2; handshake_id = adapter_id + 1;
     *adapter = (void *)adapter_id;

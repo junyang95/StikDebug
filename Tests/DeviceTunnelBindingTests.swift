@@ -13,6 +13,7 @@ public enum StikJIT {
 @_silgen_name("binding_test_reset") private func reset()
 @_silgen_name("binding_test_count") private func count(_ event: Int32) -> Int32
 @_silgen_name("binding_test_tunnel_mode") private func tunnelMode(_ mode: Int32)
+@_silgen_name("binding_test_fail_stage") private func failStage(_ stage: Int32)
 @_silgen_name("binding_test_socket_errors") private func socketErrors(_ message: UnsafePointer<CChar>, _ failedHandshakes: Int32)
 @_silgen_name("binding_test_identity_mode") private func identityMode(_ mode: Int32)
 @_silgen_name("binding_test_udid") private func actualUDID(_ value: UnsafePointer<CChar>)
@@ -249,7 +250,57 @@ public enum StikJIT {
                 precondition(detail.contains("[RPPairing port=51002 #2]") && detail.contains(resetError))
                 precondition(!detail.contains(pairing.path))
             } catch { preconditionFailure("Unexpected error: \(error)") }
-            precondition(events.count == 1 && events[0].contains("49152") && events[0].contains("600 ms"))
+            let retries = events.filter { $0.contains("600 ms") }
+            precondition(retries.count == 1 && retries[0].contains("49152"))
+            precondition(events.contains { $0.contains("[RPPairing port=51002 #2] rp.verify failed 1/0 reset (54)") })
+            precondition(!events.contains { $0.contains("private-value") || $0.contains(pairing.path) || $0.contains("00008110") })
+        }
+        let labels = ["rp.tcp", "rp.verify", "rp.listener", "tls.tcp", "tls.handshake",
+                      "cdtunnel.handshake", "rsd.connect", "rsd.handshake"]
+        for (index, label) in labels.enumerated() {
+            run("Socket 54 identifies \(label) on both attempts without changing retry policy") {
+                resetError.withCString { socketErrors($0, 2) }
+                failStage(Int32(index))
+                var factory = recoveringFactory(localVPN)
+                var events: [String] = []
+                factory.report = { events.append($0) }
+                do {
+                    _ = try factory.makeTunnel()
+                    preconditionFailure("Failed handshake accepted")
+                } catch StikJITError.device(let code, let subCode, let detail) {
+                    precondition(code == 1 && subCode == 0 && detail.contains("[\(label)]") && detail.contains(resetError))
+                } catch { preconditionFailure("Unexpected error: \(error)") }
+                precondition(waits == [0.6] && credentialLoads == 0 && count(0) == 2)
+                for attempt in 1...2 {
+                    let lines = events.filter { $0.contains("#\(attempt)]") && $0.contains("ms") && !$0.contains("→") }
+                    precondition(lines.count == index + 2)
+                    precondition(lines.last!.contains("\(label) failed 1/0 reset (54)"))
+                    for i in 0...index { precondition(lines[i].contains("] \(labels[i]) +")) }
+                }
+            }
+        }
+        try run("Successful retry has a fresh trace and verifies the new connection") {
+            resetError.withCString { socketErrors($0, 1) }
+            failStage(4)
+            var events: [String] = []
+            var factory = recoveringFactory(localVPN)
+            factory.report = { events.append($0) }
+            try factory.makeTunnel().free()
+            precondition(events.contains { $0.contains("#1] tls.handshake failed") })
+            precondition(events.contains { $0.contains("#2] rp.tcp") })
+            precondition(events.contains { $0.contains("#2] rsd.connected") })
+            precondition(events.contains("[Binding] lockdown.read") && count(4) == 1)
+            precondition(!events.contains { $0.contains("private-value") || $0.contains(pairing.path) || $0.contains("00008110") })
+        }
+        run("Lockdown resets retain the binding failure without replaying a handshake") {
+            identityMode(6)
+            resetError.withCString { socketErrors($0, 0) }
+            var factory = recoveringFactory(localVPN)
+            var events: [String] = []
+            factory.report = { events.append($0) }
+            rejects(.identityUnavailable) { _ = try factory.makeTunnel() }
+            precondition(events.contains("[Binding] lockdown.connect failed 1/0 reset (54)"))
+            precondition(waits.isEmpty && count(0) == 1)
         }
         run("Recovered tunnel still rejects a mismatched device") {
             resetError.withCString { socketErrors($0, 1) }

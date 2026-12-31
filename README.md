@@ -2,7 +2,7 @@
 
 ## JIT启动器 — integrated iOS app
 
-This branch adds **JIT启动器** (2.0.10, build 21), a standalone SwiftUI app integrating
+This branch adds **JIT启动器** (2.0.11, build 22), a standalone SwiftUI app integrating
 StikDebug's installed-app launch/JIT workflow and device tools, on-device pairing,
 the StikJIT engine, and [LocalDevVPN](https://github.com/jkcoxson/LocalDevVPN).
 Four tabs cover applications, the seven-step pairing guide, debugging tools, and
@@ -15,11 +15,16 @@ The application list shows only targets with `get-task-allow`, excludes the
 launcher itself, and loads their real icons from the device. An unavailable icon
 uses a fallback without preventing the rest of the list from loading.
 
+Version 2.0.11 uses idevice 0.1.69 with jktcp 0.1.8. A local callback reports
+the native TCP, Remote Pairing, TLS, CDTunnel and RSD stages in the JIT log.
+The 2.0.10 retry schedule and per-connection device binding are unchanged.
+See [the build notes](ThirdParty/idevice/PROVENANCE.md) for the source revision,
+diagnostic patch and native test procedure.
+
 Version 2.0.10 checks the paired device and developer image before suspending
 a target for JIT. It handles partial DDI query failures, rechecks an interrupted
 mount once, diagnoses failed VPN loopback connections and validates debugger
 handles. It also updates automatic script selection and external VPN setup.
-The bundled idevice archive, header and module map are unchanged.
 
 Version 2.0.9 introduced **offline device binding**. The signing service supplies
 `wowdevice.plist` for one device; the client verifies its signature using a fixed

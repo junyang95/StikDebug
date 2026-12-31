@@ -54,6 +54,15 @@ enum ConnectionRecovery {
             }
         }
 
+        /// Emit known socket numbers without copying a native error or device fields.
+        var diagnostic: String {
+            switch self {
+            case .reset: return "reset (54)"
+            case .refused: return "refused (61)"
+            default: return rawValue
+            }
+        }
+
         /// StikDebug 3.4.0 (b4688c2). Only the device socket I/O error is
         /// eligible for longer waits. Explicit pairing and setup failures stop.
         func retryDelay(after retries: Int) -> TimeInterval? {
